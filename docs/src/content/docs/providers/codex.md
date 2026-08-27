@@ -24,6 +24,8 @@ claude-code-proxy codex auth status
 
 The proxy owns its tokens and does not read native Codex CLI credentials. It refreshes expiring access tokens with a single-flight guard. See [Files and storage](/reference/files-and-storage/) for credential locations.
 
+When the interactive monitor is enabled, the Subscription usage panel also checks the signed-in account's available full-reset credits. It performs one read-only account request at startup and every ten minutes, showing the available count and the earliest known expiration on sufficiently wide terminals. Failure of this optional request leaves model traffic and the latest displayed quota data unchanged; `--no-monitor` disables the check entirely.
+
 ## Models and fast mode
 
 Use `claude-code-proxy models` as the current catalog. Model access depends on your ChatGPT account. A model rejected by the subscription produces the upstream error verbatim.

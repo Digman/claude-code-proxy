@@ -1388,11 +1388,11 @@ async fn smoke_codex_http_empty_completions_exhaust_to_service_unavailable() {
         body_text.contains("Codex completed without producing output"),
         "unexpected exhaustion body: {body_text}"
     );
-    // Initial attempt plus MAX_EMPTY_COMPLETION_RETRIES retries.
+    // Initial attempt plus one corrective retry.
     assert_eq!(
         attempts.load(std::sync::atomic::Ordering::SeqCst),
-        11,
-        "retry loop must stay bounded"
+        2,
+        "empty completion must stop after one corrective retry"
     );
 }
 
@@ -3028,6 +3028,55 @@ async fn smoke_codex_websocket_stream_retries_terminal_only_completion_with_full
 
 #[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "multi_thread")]
+async fn smoke_codex_websocket_buffered_empty_completions_stop_after_one_retry() {
+    let _guard = env_lock();
+    let _delay_guard = ZeroRetryDelayGuard::enable();
+    let config = TempDir::new().unwrap();
+    write_auth(config.path(), "codex");
+    clear_codex_websocket_pool_for_tests();
+    clear_all_continuations_for_tests();
+
+    let request_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let upstream = spawn_websocket_always_empty_completion_upstream(request_count.clone()).await;
+
+    let _config_env = EnvGuard::set("CCP_CONFIG_DIR", config.path());
+    let _base_url_env = EnvGuard::set("CCP_CODEX_BASE_URL", &upstream);
+    let _transport_env = EnvGuard::set("CCP_CODEX_TRANSPORT", "websocket");
+
+    let response = call_messages_body(json!({
+        "model": "gpt-5.5",
+        "max_tokens": 64,
+        "stream": false,
+        "messages": [{"role":"user","content":"one"}]
+    }))
+    .await;
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body_text = String::from_utf8_lossy(&body);
+
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "exhausted empty completions must surface an explicit error: {body_text}"
+    );
+    assert!(
+        body_text.contains("Codex completed without producing output"),
+        "unexpected exhaustion body: {body_text}"
+    );
+    assert_eq!(
+        request_count.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "buffered empty completion must stop after one corrective retry"
+    );
+
+    clear_all_continuations_for_tests();
+    clear_codex_websocket_pool_for_tests();
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(flavor = "multi_thread")]
 async fn smoke_codex_websocket_empty_completions_exhaust_to_service_unavailable() {
     let _guard = env_lock();
     let _delay_guard = ZeroRetryDelayGuard::enable();
@@ -3065,11 +3114,11 @@ async fn smoke_codex_websocket_empty_completions_exhaust_to_service_unavailable(
         body_text.contains("Codex completed without producing output"),
         "unexpected exhaustion body: {body_text}"
     );
-    // Initial attempt plus MAX_RETRYABLE_LIVE_STREAM_RETRIES full-context retries.
+    // Initial attempt plus one corrective full-context retry.
     assert_eq!(
         request_count.load(std::sync::atomic::Ordering::SeqCst),
-        11,
-        "retry loop must stay bounded"
+        2,
+        "empty completion must stop after one corrective retry"
     );
 
     clear_all_continuations_for_tests();

@@ -6,7 +6,8 @@ use std::{
 
 use super::{
     ActiveRequest, CompletedRequest, EgressState, EndpointKind, MonitorState, ProviderCredits,
-    ProviderQuota, ProviderQuotaWindow, RequestStatus, SessionUsage, session_summaries,
+    ProviderQuota, ProviderQuotaWindow, ProviderResetCredits, RequestStatus, SessionUsage,
+    session_summaries,
 };
 
 const TICK_MILLIS: u64 = 250;
@@ -396,6 +397,13 @@ fn mock_state_for_tick(
                     balance: None,
                 },
                 updated_at: now - Duration::from_secs(3),
+            },
+        )]),
+        provider_reset_credits: HashMap::from([(
+            "codex".to_string(),
+            ProviderResetCredits {
+                available_count: 2,
+                earliest_expires_at: Some(now + Duration::from_secs(28 * 86_400)),
             },
         )]),
         provider_egress: HashMap::from([(

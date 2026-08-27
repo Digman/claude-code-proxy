@@ -158,6 +158,11 @@ pub enum MonitorEvent {
         limit_reached: bool,
         credits: ProviderCredits,
     },
+    /// Replaces the account reset-credit summary for one provider.
+    ProviderResetCreditsUpdated {
+        provider: String,
+        summary: ProviderResetCredits,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -279,6 +284,8 @@ pub struct MonitorState {
     pub started_at: SystemTime,
     /// Latest account quota snapshots keyed by provider identifier.
     pub provider_quotas: HashMap<String, ProviderQuota>,
+    /// Latest account reset-credit summaries keyed by provider identifier.
+    pub provider_reset_credits: HashMap<String, ProviderResetCredits>,
     /// Latest independently observed public egress keyed by provider identifier.
     pub provider_egress: HashMap<String, EgressState>,
     pub sessions: Vec<SessionSummary>,
@@ -311,6 +318,13 @@ pub struct ProviderCredits {
     pub has_credits: Option<bool>,
     pub unlimited: Option<bool>,
     pub balance: Option<f64>,
+}
+
+/// Available account reset credits and the earliest known expiration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProviderResetCredits {
+    pub available_count: u64,
+    pub earliest_expires_at: Option<SystemTime>,
 }
 
 #[derive(Debug, Clone)]
@@ -355,6 +369,7 @@ struct MonitorStore {
     active: HashMap<String, ActiveRequest>,
     recent: VecDeque<CompletedRequest>,
     provider_quotas: HashMap<String, ProviderQuota>,
+    provider_reset_credits: HashMap<String, ProviderResetCredits>,
     provider_egress: HashMap<String, EgressState>,
     session_usage: HashMap<Option<String>, SessionUsage>,
     session_output_buckets: HashMap<Option<String>, Vec<(u64, u64)>>,
@@ -386,6 +401,7 @@ impl MonitorHandle {
                 active: HashMap::new(),
                 recent: VecDeque::new(),
                 provider_quotas: HashMap::new(),
+                provider_reset_credits: HashMap::new(),
                 provider_egress: HashMap::new(),
                 session_usage: HashMap::new(),
                 session_output_buckets: HashMap::new(),
@@ -406,6 +422,7 @@ impl MonitorHandle {
             Err(_) => MonitorState {
                 started_at: SystemTime::now(),
                 provider_quotas: HashMap::new(),
+                provider_reset_credits: HashMap::new(),
                 provider_egress: HashMap::new(),
                 sessions: Vec::new(),
                 active: Vec::new(),
@@ -585,6 +602,18 @@ impl MonitorHandle {
             windows,
             limit_reached,
             credits,
+        });
+    }
+
+    /// Publishes the latest account reset-credit summary for one provider.
+    pub fn provider_reset_credits_updated(
+        &self,
+        provider: impl Into<String>,
+        summary: ProviderResetCredits,
+    ) {
+        self.publish(MonitorEvent::ProviderResetCreditsUpdated {
+            provider: provider.into(),
+            summary,
         });
     }
 }
@@ -887,6 +916,9 @@ impl MonitorStore {
                     );
                 }
             }
+            MonitorEvent::ProviderResetCreditsUpdated { provider, summary } => {
+                self.provider_reset_credits.insert(provider, summary);
+            }
         }
     }
 
@@ -1036,6 +1068,7 @@ impl MonitorStore {
         MonitorState {
             started_at: self.started_at,
             provider_quotas: self.provider_quotas.clone(),
+            provider_reset_credits: self.provider_reset_credits.clone(),
             provider_egress: self.provider_egress.clone(),
             sessions,
             active,
@@ -1294,6 +1327,21 @@ mod tests {
         monitor.provider_quota_updated("codex", Vec::new(), false, ProviderCredits::default());
 
         assert!(!monitor.snapshot().provider_quotas.contains_key("codex"));
+    }
+
+    #[test]
+    fn provider_reset_credit_updates_are_isolated_from_quota_snapshots() {
+        let monitor = MonitorHandle::new(10);
+        let summary = ProviderResetCredits {
+            available_count: 2,
+            earliest_expires_at: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000)),
+        };
+
+        monitor.provider_reset_credits_updated("codex", summary);
+
+        let state = monitor.snapshot();
+        assert_eq!(state.provider_reset_credits["codex"], summary);
+        assert!(!state.provider_quotas.contains_key("codex"));
     }
 
     #[test]

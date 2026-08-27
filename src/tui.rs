@@ -33,8 +33,8 @@ use tokio::sync::oneshot;
 use crate::{
     monitor::{
         ActiveRequest, CompletedRequest, EgressState, MockMonitor, MonitorHandle, MonitorState,
-        ProviderCredits, ProviderQuota, ProviderQuotaWindow, SESSION_TOKEN_BUCKET_SECS,
-        SessionSummary,
+        ProviderCredits, ProviderQuota, ProviderQuotaWindow, ProviderResetCredits,
+        SESSION_TOKEN_BUCKET_SECS, SessionSummary,
     },
     paths,
     registry::Registry,
@@ -369,6 +369,7 @@ fn render(frame: &mut ratatui::Frame<'_>, app: &mut MonitorApp, state: &MonitorS
     frame.render_widget(Block::default().style(Style::default().bg(BG)), area);
 
     let codex_quota = state.provider_quotas.get("codex");
+    let codex_reset_credits = state.provider_reset_credits.get("codex");
     let root = Layout::default()
         .direction(Direction::Vertical)
         .constraints(if codex_quota.is_some() {
@@ -396,7 +397,7 @@ fn render(frame: &mut ratatui::Frame<'_>, app: &mut MonitorApp, state: &MonitorS
     let content_offset = usize::from(codex_quota.is_some());
     render_header(frame, root[0], app, state);
     if let Some(quota) = codex_quota {
-        render_subscription_usage(frame, root[1], quota);
+        render_subscription_usage(frame, root[1], quota, codex_reset_credits);
     }
     match app.detail {
         Some(DetailView::Session) => {
@@ -491,7 +492,12 @@ fn render_header(
     frame.render_widget(Paragraph::new(text).style(Style::default().bg(TEAL)), area);
 }
 
-fn render_subscription_usage(frame: &mut ratatui::Frame<'_>, area: Rect, quota: &ProviderQuota) {
+fn render_subscription_usage(
+    frame: &mut ratatui::Frame<'_>,
+    area: Rect,
+    quota: &ProviderQuota,
+    reset_credits: Option<&ProviderResetCredits>,
+) {
     let block = panel("Subscription usage", false);
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -501,7 +507,9 @@ fn render_subscription_usage(frame: &mut ratatui::Frame<'_>, area: Rect, quota: 
 
     let line = quota_line(
         quota,
+        reset_credits,
         LayoutTier::for_outer_width(area.width),
+        area.width,
         SystemTime::now(),
     );
     frame.render_widget(
@@ -517,7 +525,13 @@ fn quota_window(quota: &ProviderQuota, minutes: u64) -> Option<&ProviderQuotaWin
         .find(|window| window.window_minutes == minutes)
 }
 
-fn quota_line(quota: &ProviderQuota, tier: LayoutTier, now: SystemTime) -> Line<'static> {
+fn quota_line(
+    quota: &ProviderQuota,
+    reset_credits: Option<&ProviderResetCredits>,
+    tier: LayoutTier,
+    outer_width: u16,
+    now: SystemTime,
+) -> Line<'static> {
     let five_hour = quota_window(quota, 300);
     let week = quota_window(quota, 10_080);
     let single_window = match (five_hour, week) {
@@ -530,6 +544,13 @@ fn quota_line(quota: &ProviderQuota, tier: LayoutTier, now: SystemTime) -> Line<
     match tier {
         LayoutTier::Wide | LayoutTier::Expanded => {
             let wide = tier == LayoutTier::Wide;
+            let paired_meter_width = if wide && reset_credits.is_some() {
+                10
+            } else if wide {
+                18
+            } else {
+                8
+            };
             if let Some((label, window)) = single_window {
                 push_quota_meter(
                     &mut spans,
@@ -545,7 +566,7 @@ fn quota_line(quota: &ProviderQuota, tier: LayoutTier, now: SystemTime) -> Line<
                     &mut spans,
                     "5h",
                     five_hour,
-                    if wide { 18 } else { 8 },
+                    paired_meter_width,
                     wide,
                     false,
                     now,
@@ -555,13 +576,20 @@ fn quota_line(quota: &ProviderQuota, tier: LayoutTier, now: SystemTime) -> Line<
                     &mut spans,
                     "Week",
                     week,
-                    if wide { 18 } else { 8 },
+                    paired_meter_width,
                     wide,
                     false,
                     now,
                 );
             }
-            push_quota_status(&mut spans, quota, now, wide);
+            let reset_detail = if outer_width >= 190 {
+                ResetCreditDetail::Full
+            } else if outer_width >= 180 {
+                ResetCreditDetail::Compact
+            } else {
+                ResetCreditDetail::Count
+            };
+            push_quota_status(&mut spans, quota, reset_credits, now, wide, reset_detail);
         }
         LayoutTier::Medium | LayoutTier::Narrow => {
             let verbose = tier == LayoutTier::Medium;
@@ -661,16 +689,28 @@ fn push_quota_text(
     }
 }
 
+#[derive(Clone, Copy)]
+enum ResetCreditDetail {
+    Count,
+    Compact,
+    Full,
+}
+
 fn push_quota_status(
     spans: &mut Vec<Span<'static>>,
     quota: &ProviderQuota,
+    reset_credits: Option<&ProviderResetCredits>,
     now: SystemTime,
     verbose: bool,
+    reset_detail: ResetCreditDetail,
 ) {
     if let Some((label, color)) = credits_label(quota.credits) {
         spans.push(quota_separator());
         spans.push(Span::styled("● ", Style::default().fg(color)));
         spans.push(Span::styled(label, Style::default().fg(DIM_WHITE)));
+    }
+    if let Some(reset_credits) = reset_credits {
+        push_reset_credit_status(spans, reset_credits, now, reset_detail);
     }
     let age = now
         .duration_since(quota.updated_at)
@@ -683,6 +723,47 @@ fn push_quota_status(
         },
         Style::default().fg(DIM),
     ));
+}
+
+fn push_reset_credit_status(
+    spans: &mut Vec<Span<'static>>,
+    reset_credits: &ProviderResetCredits,
+    now: SystemTime,
+    detail: ResetCreditDetail,
+) {
+    spans.push(quota_separator());
+    let count = reset_credits.available_count;
+    let label = match detail {
+        ResetCreditDetail::Full if count == 1 => "full reset 1".to_string(),
+        ResetCreditDetail::Full => format!("full resets {count}"),
+        ResetCreditDetail::Count | ResetCreditDetail::Compact => format!("resets {count}"),
+    };
+    spans.push(Span::styled(
+        label,
+        Style::default()
+            .fg(if count > 0 { GREEN } else { DIM_WHITE })
+            .add_modifier(Modifier::BOLD),
+    ));
+
+    if count == 0 || matches!(detail, ResetCreditDetail::Count) {
+        return;
+    }
+    let Some(expires_at) = reset_credits
+        .earliest_expires_at
+        .filter(|expires_at| *expires_at > now)
+    else {
+        return;
+    };
+    let Some(expiry) = format_reset_expiry(expires_at) else {
+        return;
+    };
+    let expiry = match detail {
+        ResetCreditDetail::Count => return,
+        ResetCreditDetail::Compact => format!(" · exp {expiry}"),
+        ResetCreditDetail::Full if count == 1 => format!(" · expires {expiry}"),
+        ResetCreditDetail::Full => format!(" · earliest expires {expiry}"),
+    };
+    spans.push(Span::styled(expiry, Style::default().fg(DIM_WHITE)));
 }
 
 fn quota_separator() -> Span<'static> {
@@ -2191,6 +2272,19 @@ fn format_system_time(time: SystemTime) -> String {
     format_system_time_in_zone(time, TimeZone::system())
 }
 
+fn format_reset_expiry(time: SystemTime) -> Option<String> {
+    format_reset_expiry_in_zone(time, TimeZone::system())
+}
+
+fn format_reset_expiry_in_zone(time: SystemTime, time_zone: TimeZone) -> Option<String> {
+    let timestamp = Timestamp::try_from(time).ok()?;
+    Some(
+        Zoned::new(timestamp, time_zone)
+            .strftime("%-m/%-d")
+            .to_string(),
+    )
+}
+
 fn format_system_time_in_zone(time: SystemTime, time_zone: TimeZone) -> String {
     let Ok(timestamp) = Timestamp::try_from(time) else {
         return "-".to_string();
@@ -2289,6 +2383,17 @@ mod tests {
         let time_zone = TimeZone::fixed(jiff::tz::offset(5));
 
         assert_eq!(format_system_time_in_zone(timestamp, time_zone), "01:00:00");
+    }
+
+    #[test]
+    fn reset_credit_expiry_uses_compact_local_month_and_day() {
+        let timestamp = SystemTime::UNIX_EPOCH + Duration::from_secs(1_789_948_800);
+        let time_zone = TimeZone::fixed(jiff::tz::offset(0));
+
+        assert_eq!(
+            format_reset_expiry_in_zone(timestamp, time_zone).as_deref(),
+            Some("9/21")
+        );
     }
 
     #[test]
@@ -2861,7 +2966,12 @@ mod tests {
         let quota = state.provider_quotas.get("codex").unwrap();
         let render_at = |width| {
             let buffer = draw(width, 3, |frame| {
-                render_subscription_usage(frame, frame.area(), quota)
+                render_subscription_usage(
+                    frame,
+                    frame.area(),
+                    quota,
+                    state.provider_reset_credits.get("codex"),
+                )
             });
             buffer_text(&buffer)
         };
@@ -2883,11 +2993,73 @@ mod tests {
         let expanded = render_at(120);
         assert!(expanded.contains('█'), "{expanded}");
         assert!(expanded.contains("extra credits available"), "{expanded}");
+        assert!(expanded.contains("resets 2"), "{expanded}");
+        assert!(!expanded.contains("earliest expires"), "{expanded}");
 
-        let wide = render_at(180);
-        assert!(wide.contains("72% left"), "{wide}");
-        assert!(wide.contains("41% left"), "{wide}");
+        let minimum_wide = render_at(154);
+        assert!(minimum_wide.contains("resets 2"), "{minimum_wide}");
+        assert!(minimum_wide.contains("updated 3s ago"), "{minimum_wide}");
+
+        let compact_expiry = render_at(180);
+        assert!(compact_expiry.contains("72% left"), "{compact_expiry}");
+        assert!(compact_expiry.contains("41% left"), "{compact_expiry}");
+        assert!(compact_expiry.contains("resets 2"), "{compact_expiry}");
+        assert!(compact_expiry.contains("exp "), "{compact_expiry}");
+        assert!(!compact_expiry.contains("full resets"), "{compact_expiry}");
+        assert!(
+            compact_expiry.contains("updated 3s ago"),
+            "{compact_expiry}"
+        );
+
+        let wide = render_at(190);
+        assert!(wide.contains("full resets 2"), "{wide}");
+        assert!(wide.contains("earliest expires"), "{wide}");
         assert!(wide.contains("updated 3s ago"), "{wide}");
+    }
+
+    #[test]
+    fn subscription_usage_compact_expiry_preserves_dynamic_status_at_180_columns() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_798_588_800);
+        let mut state = mock_state();
+        let quota = state.provider_quotas.get_mut("codex").unwrap();
+        quota.updated_at = now - Duration::from_secs(99);
+        quota.windows[0].resets_at = Some(now + Duration::from_secs(6_180));
+        quota.windows[1].resets_at = Some(now + Duration::from_secs(507_600));
+        let reset_credits = ProviderResetCredits {
+            available_count: 10,
+            earliest_expires_at: Some(now + Duration::from_secs(86_400)),
+        };
+
+        let rendered = draw(180, 3, |frame| {
+            let line = quota_line(quota, Some(&reset_credits), LayoutTier::Wide, 180, now);
+            frame.render_widget(Paragraph::new(line), Rect::new(1, 1, 178, 1));
+        });
+        let rendered = buffer_text(&rendered);
+
+        assert!(rendered.contains("resets 10 · exp 12/31"), "{rendered}");
+        assert!(rendered.contains("updated 1m39s ago"), "{rendered}");
+    }
+
+    #[test]
+    fn subscription_usage_shows_zero_resets_without_an_expiry() {
+        let state = mock_state();
+        let quota = state.provider_quotas.get("codex").unwrap();
+        let reset_credits = ProviderResetCredits {
+            available_count: 0,
+            earliest_expires_at: Some(SystemTime::now() + Duration::from_secs(86_400)),
+        };
+
+        let line = quota_line(
+            quota,
+            Some(&reset_credits),
+            LayoutTier::Wide,
+            190,
+            SystemTime::now(),
+        )
+        .to_string();
+
+        assert!(line.contains("full resets 0"), "{line}");
+        assert!(!line.contains("expires"), "{line}");
     }
 
     #[test]
@@ -2907,8 +3079,8 @@ mod tests {
             },
             updated_at: now - Duration::from_secs(9),
         };
-        let wide = quota_line(&quota, LayoutTier::Wide, now).to_string();
-        let expanded = quota_line(&quota, LayoutTier::Expanded, now).to_string();
+        let wide = quota_line(&quota, None, LayoutTier::Wide, 180, now).to_string();
+        let expanded = quota_line(&quota, None, LayoutTier::Expanded, 120, now).to_string();
 
         for line in [&wide, &expanded] {
             assert!(line.contains("Week"), "{line}");
@@ -2932,7 +3104,7 @@ mod tests {
         );
 
         let rendered = draw(120, 3, |frame| {
-            let line = quota_line(&quota, LayoutTier::Expanded, now);
+            let line = quota_line(&quota, None, LayoutTier::Expanded, 120, now);
             frame.render_widget(Paragraph::new(line), frame.area());
         });
         let rendered = buffer_text(&rendered);
@@ -2940,7 +3112,7 @@ mod tests {
         assert!(rendered.contains("9s ago"), "{rendered}");
 
         quota.windows[0].window_minutes = 300;
-        let five_hour = quota_line(&quota, LayoutTier::Expanded, now).to_string();
+        let five_hour = quota_line(&quota, None, LayoutTier::Expanded, 120, now).to_string();
         assert!(five_hour.contains("5h"), "{five_hour}");
         assert!(!five_hour.contains("Week"), "{five_hour}");
         assert!(!five_hour.contains("Week unavailable"), "{five_hour}");

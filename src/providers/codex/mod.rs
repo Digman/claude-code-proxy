@@ -8,10 +8,13 @@ pub(crate) mod events;
 pub mod images;
 pub mod native;
 pub mod request_summary;
+mod reset_credits;
 pub mod search;
 pub mod transcription;
 pub mod translate;
 pub mod websocket;
+
+pub use self::reset_credits::refresh_codex_reset_credits;
 
 use async_trait::async_trait;
 use axum::Json;
@@ -60,7 +63,8 @@ use self::translate::request::{
 
 const MAX_RETRYABLE_LIVE_STREAM_RETRIES: u32 = 10;
 const MAX_RESPONSE_TIMEOUT_RETRIES: u32 = 1;
-const MAX_EMPTY_COMPLETION_RETRIES: u32 = 10;
+/// One corrective retry preserves transient recovery without multiplying subscription usage.
+const MAX_EMPTY_COMPLETION_RETRIES: u32 = 1;
 const EMPTY_CODEX_COMPLETION_DETAIL: &str = "empty_codex_completion";
 const LIVE_STREAM_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 use self::translate::stream::translate_stream_bytes_with_traffic;
@@ -391,10 +395,34 @@ impl CodexProvider {
                 break response;
             }
             // A successful terminal event with no output would translate into
-            // an empty end_turn; retry with full context instead.
+            // an empty end_turn. Allow one corrective retry, using full context
+            // when the failed attempt was incremental, then fail explicitly.
             let error = empty_buffered_completion_error();
-            drop_live_continuation_for_retry(&mut continuation);
-            if attempt >= MAX_EMPTY_COMPLETION_RETRIES {
+            let dropped_continuation = drop_live_continuation_for_retry(&mut continuation);
+            let actual_transport = match response.transport {
+                client::ActualTransport::Http => "http",
+                client::ActualTransport::WebSocket => "websocket",
+            };
+            if empty_completion_retry_limit_reached(attempt) {
+                log.warn(
+                    "empty_completion_retry_exhausted",
+                    Some(serde_json::Map::from_iter([
+                        ("reqId".to_string(), serde_json::json!(&req_id)),
+                        (
+                            "actualTransport".to_string(),
+                            serde_json::json!(actual_transport),
+                        ),
+                        ("attempts".to_string(), serde_json::json!(attempt + 1)),
+                        (
+                            "maxAttempts".to_string(),
+                            serde_json::json!(MAX_EMPTY_COMPLETION_RETRIES + 1),
+                        ),
+                        (
+                            "droppedContinuation".to_string(),
+                            serde_json::json!(dropped_continuation),
+                        ),
+                    ])),
+                );
                 abort_compaction_attempt(ctx.session_id.as_deref(), compaction_attempt);
                 abort_continuation_for_owner(&request_continuation);
                 return map_codex_error_to_response(&error);
@@ -405,6 +433,27 @@ impl CodexProvider {
                 abort_continuation_for_owner(&request_continuation);
                 return map_codex_error_to_response(&error);
             }
+            log.info(
+                "empty_completion_retry",
+                Some(serde_json::Map::from_iter([
+                    ("reqId".to_string(), serde_json::json!(&req_id)),
+                    (
+                        "actualTransport".to_string(),
+                        serde_json::json!(actual_transport),
+                    ),
+                    ("failedAttempt".to_string(), serde_json::json!(attempt + 1)),
+                    ("nextAttempt".to_string(), serde_json::json!(attempt + 2)),
+                    (
+                        "maxAttempts".to_string(),
+                        serde_json::json!(MAX_EMPTY_COMPLETION_RETRIES + 1),
+                    ),
+                    ("delayMs".to_string(), serde_json::json!(delay.wait_ms)),
+                    (
+                        "droppedContinuation".to_string(),
+                        serde_json::json!(dropped_continuation),
+                    ),
+                ])),
+            );
             attempt += 1;
             sleep(delay.wait_ms).await;
         };
@@ -739,6 +788,21 @@ fn provider_retry_telemetry(
     }
 }
 
+fn empty_completion_retry_telemetry(
+    configured_transport: config::CodexTransport,
+    actual_transport: websocket::CodexLiveTransport,
+) -> LiveRetryTelemetry {
+    LiveRetryTelemetry {
+        route: LiveRecoveryRoute {
+            configured_transport,
+            actual_transport,
+        },
+        attempt_scope: "empty_completion",
+        max_attempts: MAX_EMPTY_COMPLETION_RETRIES + 1,
+        timeout_retries_used: None,
+    }
+}
+
 fn live_recovery_fields(
     ctx: &RequestContext,
     route: LiveRecoveryRoute,
@@ -935,6 +999,7 @@ async fn live_stream_response(
     );
     let mut attempt = 0_u32;
     let mut response_timeout_retries = 0_u32;
+    let mut empty_completion_retries = 0_u32;
     let mut continuation = Some(continuation);
 
     loop {
@@ -1090,6 +1155,20 @@ async fn live_stream_response(
                     attempt += 1;
                     continue;
                 }
+                let empty_completion = is_empty_completion_error(&error);
+                if empty_completion
+                    && empty_completion_retry_limit_reached(empty_completion_retries)
+                {
+                    log_live_transport_retry_exhausted(
+                        &ctx,
+                        &error,
+                        empty_completion_retry_telemetry(transport, actual_transport),
+                        empty_completion_retries + 1,
+                        "empty_completion_limit",
+                    );
+                    cleanup.abort();
+                    return map_codex_error_to_response(&error);
+                }
                 if response_timeout_retry_attempted {
                     response_timeout_retries = response_timeout_retries.max(1);
                 }
@@ -1118,17 +1197,25 @@ async fn live_stream_response(
                 if is_websocket_response_timeout(&error) {
                     response_timeout_retries += 1;
                 }
-                let delay = compute_backoff_delay(attempt, error.retry_after.as_deref());
+                let retry_attempt_index = if empty_completion {
+                    empty_completion_retries
+                } else {
+                    attempt
+                };
+                let retry_telemetry = if empty_completion {
+                    empty_completion_retry_telemetry(transport, actual_transport)
+                } else {
+                    provider_retry_telemetry(transport, actual_transport, response_timeout_retries)
+                };
+                let failed_attempt = retry_attempt_index + 1;
+                let delay =
+                    compute_backoff_delay(retry_attempt_index, error.retry_after.as_deref());
                 if delay.exceeds_budget {
                     log_live_transport_retry_exhausted(
                         &ctx,
                         &error,
-                        provider_retry_telemetry(
-                            transport,
-                            actual_transport,
-                            response_timeout_retries,
-                        ),
-                        attempt + 1,
+                        retry_telemetry,
+                        failed_attempt,
                         "backoff_budget",
                     );
                     cleanup.abort();
@@ -1137,10 +1224,13 @@ async fn live_stream_response(
                 log_live_transport_retry(
                     &ctx,
                     &error,
-                    provider_retry_telemetry(transport, actual_transport, response_timeout_retries),
-                    attempt + 1,
+                    retry_telemetry,
+                    failed_attempt,
                     delay.wait_ms,
                 );
+                if empty_completion {
+                    empty_completion_retries += 1;
+                }
                 attempt += 1;
                 sleep(delay.wait_ms).await;
             }
@@ -1655,6 +1745,14 @@ fn is_empty_codex_success_completion(upstream_sse: &[u8]) -> bool {
 
 fn is_codex_success_terminal_event(payload: &serde_json::Value) -> bool {
     events::event_is_success_terminal(payload)
+}
+
+fn empty_completion_retry_limit_reached(retries: u32) -> bool {
+    retries >= MAX_EMPTY_COMPLETION_RETRIES
+}
+
+fn is_empty_completion_error(error: &client::CodexError) -> bool {
+    error.detail.as_deref() == Some(EMPTY_CODEX_COMPLETION_DETAIL)
 }
 
 fn live_retry_limit_reached(
@@ -3028,6 +3126,20 @@ mod tests {
             telemetry.timeout_retries_used,
             Some(MAX_RESPONSE_TIMEOUT_RETRIES)
         );
+    }
+
+    #[test]
+    fn empty_completion_retry_policy_allows_one_corrective_retry() {
+        assert!(!empty_completion_retry_limit_reached(0));
+        assert!(empty_completion_retry_limit_reached(1));
+
+        let telemetry = empty_completion_retry_telemetry(
+            config::CodexTransport::Auto,
+            websocket::CodexLiveTransport::WebSocket,
+        );
+        assert_eq!(telemetry.attempt_scope, "empty_completion");
+        assert_eq!(telemetry.max_attempts, 2);
+        assert_eq!(telemetry.timeout_retries_used, None);
     }
 
     #[test]

@@ -5,6 +5,8 @@ description: Release notes for claude-code-proxy.
 
 ## Unreleased
 
+- Codex empty completions receive at most one corrective retry instead of up to ten, preventing a single request from multiplying subscription usage while preserving transient recovery.
+- The Codex Subscription usage panel shows available full-reset credits and their earliest known expiration without adding work to model requests.
 - Codex sessions can recover from retryable mid-stream network interruptions through Claude Code's built-in non-streaming fallback while a content block is still open. Completed tool calls are finalized instead of replayed, closed text blocks fail explicitly instead of being silently truncated, and Codex setup examples now leave recovery enabled.
 
 ## v0.1.35 (2026-08-19)
