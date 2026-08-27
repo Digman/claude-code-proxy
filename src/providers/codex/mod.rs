@@ -15,6 +15,7 @@ pub mod translate;
 pub mod websocket;
 
 pub use self::reset_credits::refresh_codex_reset_credits;
+pub use self::websocket::maintain_codex_websocket_pool;
 
 use async_trait::async_trait;
 use axum::Json;
@@ -222,6 +223,7 @@ impl CodexProvider {
         };
 
         let compact_boundary = is_compact_messages_request(&body);
+        let successful_tool_result_tail = tail_is_all_successful_tool_results(&body);
         let server_compaction_enabled = config::codex_server_compaction();
         let mut compaction_attempt = None;
         if !server_compaction_enabled && let Some(session_id) = ctx.session_id.as_deref() {
@@ -293,31 +295,56 @@ impl CodexProvider {
         let upstream_started_at = Instant::now();
         let log = create_logger("codex");
         let req_id = ctx.req_id.clone();
+        let mut upstream_request_fields = serde_json::Map::from_iter([
+            ("reqId".to_string(), serde_json::json!(&req_id)),
+            ("transport".to_string(), serde_json::json!(transport)),
+            ("model".to_string(), serde_json::json!(&resolved.model)),
+            ("stream".to_string(), serde_json::json!(want_stream)),
+            (
+                "responsesLite".to_string(),
+                serde_json::json!(use_responses_lite),
+            ),
+            (
+                "previousResponseIdEnabled".to_string(),
+                serde_json::json!(previous_response_id_enabled),
+            ),
+            (
+                "hasPreviousResponseId".to_string(),
+                serde_json::json!(continuation.candidate().previous_response_id.is_some()),
+            ),
+            (
+                "inputDeltaCount".to_string(),
+                serde_json::json!(continuation.candidate().input_delta.as_ref().map(Vec::len)),
+            ),
+            (
+                "continuationDisabledReason".to_string(),
+                serde_json::json!(continuation.candidate().disabled_reason.as_deref()),
+            ),
+            (
+                "fullInputCount".to_string(),
+                serde_json::json!(translated.input.len()),
+            ),
+            (
+                "effectiveInputCount".to_string(),
+                serde_json::json!(
+                    continuation
+                        .candidate()
+                        .input_delta
+                        .as_ref()
+                        .map_or(translated.input.len(), Vec::len)
+                ),
+            ),
+            ("turnId".to_string(), serde_json::json!(turn_id)),
+        ]);
+        if let Some(mismatch) = continuation.mismatch() {
+            upstream_request_fields.insert(
+                "continuationMismatch".to_string(),
+                continuation_mismatch_log_value(mismatch),
+            );
+        }
         log.info(
             "codex_upstream_request_started",
-            Some(serde_json::Map::from_iter([
-                ("reqId".to_string(), serde_json::json!(&req_id)),
-                ("transport".to_string(), serde_json::json!(transport)),
-                ("model".to_string(), serde_json::json!(&resolved.model)),
-                ("stream".to_string(), serde_json::json!(want_stream)),
-                (
-                    "responsesLite".to_string(),
-                    serde_json::json!(use_responses_lite),
-                ),
-                (
-                    "previousResponseIdEnabled".to_string(),
-                    serde_json::json!(previous_response_id_enabled),
-                ),
-                (
-                    "hasPreviousResponseId".to_string(),
-                    serde_json::json!(continuation.candidate().previous_response_id.is_some()),
-                ),
-                (
-                    "inputDeltaCount".to_string(),
-                    serde_json::json!(continuation.candidate().input_delta.as_ref().map(Vec::len)),
-                ),
-                ("turnId".to_string(), serde_json::json!(turn_id)),
-            ])),
+            Some(upstream_request_fields),
         );
 
         // Post to upstream with continuation
@@ -339,6 +366,7 @@ impl CodexProvider {
                     attempt: compaction_attempt,
                 },
                 configured_transport,
+                successful_tool_result_tail,
             )
             .await;
             log.info(
@@ -394,68 +422,90 @@ impl CodexProvider {
             if !is_empty_codex_success_completion(&response.body) {
                 break response;
             }
-            // A successful terminal event with no output would translate into
-            // an empty end_turn. Allow one corrective retry, using full context
-            // when the failed attempt was incremental, then fail explicitly.
-            let error = empty_buffered_completion_error();
-            let dropped_continuation = drop_live_continuation_for_retry(&mut continuation);
             let actual_transport = match response.transport {
                 client::ActualTransport::Http => "http",
                 client::ActualTransport::WebSocket => "websocket",
             };
-            if empty_completion_retry_limit_reached(attempt) {
-                log.warn(
-                    "empty_completion_retry_exhausted",
-                    Some(serde_json::Map::from_iter([
-                        ("reqId".to_string(), serde_json::json!(&req_id)),
-                        (
-                            "actualTransport".to_string(),
-                            serde_json::json!(actual_transport),
-                        ),
-                        ("attempts".to_string(), serde_json::json!(attempt + 1)),
-                        (
-                            "maxAttempts".to_string(),
-                            serde_json::json!(MAX_EMPTY_COMPLETION_RETRIES + 1),
-                        ),
-                        (
-                            "droppedContinuation".to_string(),
-                            serde_json::json!(dropped_continuation),
-                        ),
-                    ])),
-                );
-                abort_compaction_attempt(ctx.session_id.as_deref(), compaction_attempt);
-                abort_continuation_for_owner(&request_continuation);
-                return map_codex_error_to_response(&error);
+            match empty_completion_disposition(successful_tool_result_tail, attempt) {
+                EmptyCompletionDisposition::Accept => {
+                    log_empty_completion_accepted(
+                        &ctx,
+                        configured_transport,
+                        actual_transport,
+                        attempt + 1,
+                    );
+                    break response;
+                }
+                EmptyCompletionDisposition::Exhaust => {
+                    let error = empty_buffered_completion_error();
+                    let dropped_continuation = drop_live_continuation_for_retry(&mut continuation);
+                    log.warn(
+                        "empty_completion_retry_exhausted",
+                        Some(serde_json::Map::from_iter([
+                            ("reqId".to_string(), serde_json::json!(&req_id)),
+                            (
+                                "actualTransport".to_string(),
+                                serde_json::json!(actual_transport),
+                            ),
+                            ("attempts".to_string(), serde_json::json!(attempt + 1)),
+                            (
+                                "maxAttempts".to_string(),
+                                serde_json::json!(MAX_EMPTY_COMPLETION_RETRIES + 1),
+                            ),
+                            (
+                                "droppedContinuation".to_string(),
+                                serde_json::json!(dropped_continuation),
+                            ),
+                        ])),
+                    );
+                    abort_compaction_attempt(ctx.session_id.as_deref(), compaction_attempt);
+                    abort_continuation_for_owner(&request_continuation);
+                    return map_codex_error_to_response(&error);
+                }
+                EmptyCompletionDisposition::Retry {
+                    preserve_continuation,
+                } => {
+                    let error = empty_buffered_completion_error();
+                    let dropped_continuation = if preserve_continuation {
+                        false
+                    } else {
+                        drop_live_continuation_for_retry(&mut continuation)
+                    };
+                    let delay = compute_backoff_delay(attempt, None);
+                    if delay.exceeds_budget {
+                        abort_compaction_attempt(ctx.session_id.as_deref(), compaction_attempt);
+                        abort_continuation_for_owner(&request_continuation);
+                        return map_codex_error_to_response(&error);
+                    }
+                    log.info(
+                        "empty_completion_retry",
+                        Some(serde_json::Map::from_iter([
+                            ("reqId".to_string(), serde_json::json!(&req_id)),
+                            (
+                                "actualTransport".to_string(),
+                                serde_json::json!(actual_transport),
+                            ),
+                            ("failedAttempt".to_string(), serde_json::json!(attempt + 1)),
+                            ("nextAttempt".to_string(), serde_json::json!(attempt + 2)),
+                            (
+                                "maxAttempts".to_string(),
+                                serde_json::json!(MAX_EMPTY_COMPLETION_RETRIES + 1),
+                            ),
+                            ("delayMs".to_string(), serde_json::json!(delay.wait_ms)),
+                            (
+                                "droppedContinuation".to_string(),
+                                serde_json::json!(dropped_continuation),
+                            ),
+                            (
+                                "preservedContinuation".to_string(),
+                                serde_json::json!(preserve_continuation),
+                            ),
+                        ])),
+                    );
+                    attempt += 1;
+                    sleep(delay.wait_ms).await;
+                }
             }
-            let delay = compute_backoff_delay(attempt, None);
-            if delay.exceeds_budget {
-                abort_compaction_attempt(ctx.session_id.as_deref(), compaction_attempt);
-                abort_continuation_for_owner(&request_continuation);
-                return map_codex_error_to_response(&error);
-            }
-            log.info(
-                "empty_completion_retry",
-                Some(serde_json::Map::from_iter([
-                    ("reqId".to_string(), serde_json::json!(&req_id)),
-                    (
-                        "actualTransport".to_string(),
-                        serde_json::json!(actual_transport),
-                    ),
-                    ("failedAttempt".to_string(), serde_json::json!(attempt + 1)),
-                    ("nextAttempt".to_string(), serde_json::json!(attempt + 2)),
-                    (
-                        "maxAttempts".to_string(),
-                        serde_json::json!(MAX_EMPTY_COMPLETION_RETRIES + 1),
-                    ),
-                    ("delayMs".to_string(), serde_json::json!(delay.wait_ms)),
-                    (
-                        "droppedContinuation".to_string(),
-                        serde_json::json!(dropped_continuation),
-                    ),
-                ])),
-            );
-            attempt += 1;
-            sleep(delay.wait_ms).await;
         };
         if let Some(failure) = events::first_event_failure(&upstream.body) {
             abort_compaction_attempt(ctx.session_id.as_deref(), compaction_attempt);
@@ -665,6 +715,20 @@ fn count_sse_events(bytes: &[u8]) -> u64 {
     String::from_utf8_lossy(bytes).matches("event:").count() as u64
 }
 
+fn continuation_mismatch_log_value(
+    mismatch: &continuation::ContinuationMismatch,
+) -> serde_json::Value {
+    serde_json::json!({
+        "mismatchKind": mismatch.mismatch_kind,
+        "expectedPrefixCount": mismatch.expected_prefix_count,
+        "actualInputCount": mismatch.actual_input_count,
+        "firstMismatchIndex": mismatch.first_mismatch_index,
+        "expectedItemType": mismatch.expected_item_type,
+        "actualItemType": mismatch.actual_item_type,
+        "diagnosticCoverage": mismatch.diagnostic_coverage,
+    })
+}
+
 fn log_compaction_event(
     event: &str,
     ctx: &RequestContext,
@@ -684,6 +748,10 @@ fn log_compaction_event(
 
 fn live_recovery_error_kind(error: &client::CodexError) -> &'static str {
     match error.detail.as_deref() {
+        Some(websocket::WEBSOCKET_CONTINUATION_SOCKET_MISSING_DETAIL) => {
+            return "continuation_socket_missing";
+        }
+        Some("previous_response_not_found") => return "previous_response_not_found",
         Some(websocket::WEBSOCKET_KEEPALIVE_FAILURE_DETAIL) => return "keepalive_failure",
         Some(websocket::WEBSOCKET_RESPONSE_START_TIMEOUT_DETAIL)
         | Some(websocket::WEBSOCKET_RESPONSE_IDLE_TIMEOUT_DETAIL) => return "timeout",
@@ -801,6 +869,33 @@ fn empty_completion_retry_telemetry(
         max_attempts: MAX_EMPTY_COMPLETION_RETRIES + 1,
         timeout_retries_used: None,
     }
+}
+
+fn log_empty_completion_accepted(
+    ctx: &RequestContext,
+    configured_transport: config::CodexTransport,
+    actual_transport: &str,
+    attempts: u32,
+) {
+    create_logger("codex").info(
+        "empty_completion_accepted",
+        Some(serde_json::Map::from_iter([
+            ("reqId".to_string(), serde_json::json!(ctx.req_id)),
+            (
+                "configuredTransport".to_string(),
+                serde_json::json!(configured_transport.as_str()),
+            ),
+            (
+                "actualTransport".to_string(),
+                serde_json::json!(actual_transport),
+            ),
+            ("attempts".to_string(), serde_json::json!(attempts)),
+            (
+                "tailScope".to_string(),
+                serde_json::json!("all_successful_tool_results"),
+            ),
+        ])),
+    );
 }
 
 fn live_recovery_fields(
@@ -989,6 +1084,7 @@ async fn live_stream_response(
     continuation: ContinuationReservation,
     compaction: LiveStreamCompaction,
     transport: config::CodexTransport,
+    successful_tool_result_tail: bool,
 ) -> Response {
     let model = model.to_string();
     let request_continuation = continuation.clone();
@@ -1108,6 +1204,13 @@ async fn live_stream_response(
             request_body.clone(),
             compaction,
             transport,
+            matches!(
+                empty_completion_disposition(
+                    successful_tool_result_tail,
+                    empty_completion_retries,
+                ),
+                EmptyCompletionDisposition::Accept
+            ),
         )
         .await
         {
@@ -1131,7 +1234,24 @@ async fn live_stream_response(
                     cleanup.abort();
                     return map_codex_error_to_response(&error);
                 }
-                let dropped = drop_live_continuation_for_retry(&mut continuation);
+                let empty_completion = is_empty_completion_error(&error);
+                let empty_disposition = empty_completion.then(|| {
+                    empty_completion_disposition(
+                        successful_tool_result_tail,
+                        empty_completion_retries,
+                    )
+                });
+                let preserve_continuation = matches!(
+                    empty_disposition,
+                    Some(EmptyCompletionDisposition::Retry {
+                        preserve_continuation: true
+                    })
+                ) && !full_context_retry_attempted;
+                let dropped = if preserve_continuation {
+                    false
+                } else {
+                    drop_live_continuation_for_retry(&mut continuation)
+                };
                 if full_context_retry_attempted && client::is_continuation_retry_error(&error) {
                     log_live_transport_retry_exhausted(
                         &ctx,
@@ -1155,10 +1275,10 @@ async fn live_stream_response(
                     attempt += 1;
                     continue;
                 }
-                let empty_completion = is_empty_completion_error(&error);
-                if empty_completion
-                    && empty_completion_retry_limit_reached(empty_completion_retries)
-                {
+                if matches!(
+                    empty_disposition,
+                    Some(EmptyCompletionDisposition::Exhaust)
+                ) {
                     log_live_transport_retry_exhausted(
                         &ctx,
                         &error,
@@ -1264,6 +1384,7 @@ async fn live_stream_response_once(
     request_body: translate::request::ResponsesRequest,
     compaction: LiveStreamCompaction,
     transport: config::CodexTransport,
+    accept_empty_completion: bool,
 ) -> LiveStreamStart {
     let estimated_input_tokens = count_translated_tokens(&request_body);
     let mut translator = LiveStreamTranslator::with_estimated_input_tokens(
@@ -1335,9 +1456,17 @@ async fn live_stream_response_once(
             && is_codex_success_terminal_event(&payload)
             && !translator.has_semantic_output()
         {
-            return provider_retry(
-                &upstream_events,
-                empty_live_completion_error(upstream_events.actual_transport()),
+            if !accept_empty_completion {
+                return provider_retry(
+                    &upstream_events,
+                    empty_live_completion_error(upstream_events.actual_transport()),
+                );
+            }
+            log_empty_completion_accepted(
+                &ctx,
+                transport,
+                upstream_events.actual_transport().as_str(),
+                MAX_EMPTY_COMPLETION_RETRIES + 1,
             );
         }
         if translator.has_semantic_output() && !pending_chunk.is_empty() {
@@ -1717,6 +1846,34 @@ fn empty_buffered_completion_error() -> client::CodexError {
     }
 }
 
+fn tail_is_all_successful_tool_results(body: &MessagesRequest) -> bool {
+    let Some(last_message) = body.messages.last() else {
+        return false;
+    };
+    if last_message.role != "user" {
+        return false;
+    }
+    let Some(blocks) = last_message
+        .content
+        .as_array()
+        .filter(|blocks| !blocks.is_empty())
+    else {
+        return false;
+    };
+
+    blocks.iter().all(|block| {
+        block.get("type").and_then(serde_json::Value::as_str) == Some("tool_result")
+            && block
+                .get("tool_use_id")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|tool_use_id| !tool_use_id.is_empty())
+            && match block.get("is_error") {
+                None | Some(serde_json::Value::Bool(false)) => true,
+                Some(_) => false,
+            }
+    })
+}
+
 /// True when the buffered upstream body ended in a successful terminal event
 /// without ever producing semantic output (text, thinking, tool, web search).
 fn is_empty_codex_success_completion(upstream_sse: &[u8]) -> bool {
@@ -1747,8 +1904,27 @@ fn is_codex_success_terminal_event(payload: &serde_json::Value) -> bool {
     events::event_is_success_terminal(payload)
 }
 
-fn empty_completion_retry_limit_reached(retries: u32) -> bool {
-    retries >= MAX_EMPTY_COMPLETION_RETRIES
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmptyCompletionDisposition {
+    Retry { preserve_continuation: bool },
+    Accept,
+    Exhaust,
+}
+
+fn empty_completion_disposition(
+    successful_tool_result_tail: bool,
+    retries: u32,
+) -> EmptyCompletionDisposition {
+    if retries == 0 {
+        return EmptyCompletionDisposition::Retry {
+            preserve_continuation: successful_tool_result_tail,
+        };
+    }
+    if successful_tool_result_tail {
+        EmptyCompletionDisposition::Accept
+    } else {
+        EmptyCompletionDisposition::Exhaust
+    }
 }
 
 fn is_empty_completion_error(error: &client::CodexError) -> bool {
@@ -2424,6 +2600,7 @@ mod tests {
                 attempt: None,
             },
             config::CodexTransport::WebSocket,
+            false,
         )
         .await
         {
@@ -2585,6 +2762,7 @@ mod tests {
                 attempt: None,
             },
             config::CodexTransport::WebSocket,
+            false,
         )
         .await
         {
@@ -2701,6 +2879,7 @@ mod tests {
                 attempt: None,
             },
             config::CodexTransport::WebSocket,
+            false,
         )
         .await
         {
@@ -2971,6 +3150,7 @@ mod tests {
                 attempt: None,
             },
             config::CodexTransport::WebSocket,
+            false,
         )
         .await
         {
@@ -3129,9 +3309,62 @@ mod tests {
     }
 
     #[test]
-    fn empty_completion_retry_policy_allows_one_corrective_retry() {
-        assert!(!empty_completion_retry_limit_reached(0));
-        assert!(empty_completion_retry_limit_reached(1));
+    fn continuation_mismatch_log_value_contains_only_safe_structure() {
+        let value = continuation_mismatch_log_value(&continuation::ContinuationMismatch {
+            mismatch_kind: "item_fingerprint_mismatch",
+            expected_prefix_count: 878,
+            actual_input_count: 877,
+            first_mismatch_index: Some(876),
+            expected_item_type: Some("reasoning"),
+            actual_item_type: Some("message"),
+            diagnostic_coverage: "full",
+        });
+
+        assert_eq!(value["mismatchKind"], "item_fingerprint_mismatch");
+        assert_eq!(value["expectedPrefixCount"], 878);
+        assert_eq!(value["actualInputCount"], 877);
+        assert_eq!(value["firstMismatchIndex"], 876);
+        assert_eq!(value["expectedItemType"], "reasoning");
+        assert_eq!(value["actualItemType"], "message");
+        assert_eq!(value["diagnosticCoverage"], "full");
+        assert_eq!(value.as_object().map(serde_json::Map::len), Some(7));
+        for forbidden in [
+            "text",
+            "arguments",
+            "toolOutput",
+            "transcriptFingerprint",
+            "hash",
+            "sessionId",
+        ] {
+            assert!(
+                value.get(forbidden).is_none(),
+                "unexpected field: {forbidden}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_completion_policy_preserves_safe_delta_then_accepts() {
+        assert_eq!(
+            empty_completion_disposition(true, 0),
+            EmptyCompletionDisposition::Retry {
+                preserve_continuation: true
+            }
+        );
+        assert_eq!(
+            empty_completion_disposition(true, 1),
+            EmptyCompletionDisposition::Accept
+        );
+        assert_eq!(
+            empty_completion_disposition(false, 0),
+            EmptyCompletionDisposition::Retry {
+                preserve_continuation: false
+            }
+        );
+        assert_eq!(
+            empty_completion_disposition(false, 1),
+            EmptyCompletionDisposition::Exhaust
+        );
 
         let telemetry = empty_completion_retry_telemetry(
             config::CodexTransport::Auto,
@@ -3140,6 +3373,44 @@ mod tests {
         assert_eq!(telemetry.attempt_scope, "empty_completion");
         assert_eq!(telemetry.max_attempts, 2);
         assert_eq!(telemetry.timeout_retries_used, None);
+    }
+
+    #[test]
+    fn successful_tool_result_tail_requires_every_block_to_be_valid_and_successful() {
+        let request = |content: serde_json::Value| -> MessagesRequest {
+            serde_json::from_value(serde_json::json!({
+                "model": "gpt-5.6-sol",
+                "messages": [{"role": "user", "content": content}]
+            }))
+            .unwrap()
+        };
+        let success = request(serde_json::json!([
+            {"type":"tool_result","tool_use_id":"tool_1","content":"done"},
+            {"type":"tool_result","tool_use_id":"tool_2","content":"done","is_error":false}
+        ]));
+        assert!(tail_is_all_successful_tool_results(&success));
+
+        let earlier_error = request(serde_json::json!([
+            {"type":"tool_result","tool_use_id":"tool_1","content":"failed","is_error":true},
+            {"type":"tool_result","tool_use_id":"tool_2","content":"done"}
+        ]));
+        assert!(!tail_is_all_successful_tool_results(&earlier_error));
+
+        for invalid in [
+            serde_json::json!([
+                {"type":"tool_result","tool_use_id":"tool_1","content":"done"},
+                {"type":"text","text":"continue"}
+            ]),
+            serde_json::json!([
+                {"type":"tool_result","tool_use_id":"","content":"done"}
+            ]),
+            serde_json::json!([
+                {"type":"tool_result","tool_use_id":"tool_1","content":"done","is_error":null}
+            ]),
+            serde_json::json!([]),
+        ] {
+            assert!(!tail_is_all_successful_tool_results(&request(invalid)));
+        }
     }
 
     #[test]
@@ -3405,6 +3676,7 @@ mod tests {
                     attempt: Some(compaction_attempt),
                 },
                 config::CodexTransport::WebSocket,
+                false,
             ),
         )
         .await
@@ -3473,6 +3745,7 @@ mod tests {
                     attempt: Some(compaction_attempt),
                 },
                 config::CodexTransport::WebSocket,
+                false,
             )
             .await
         });
@@ -3558,6 +3831,7 @@ mod tests {
                     attempt: Some(compaction_attempt),
                 },
                 config::CodexTransport::WebSocket,
+                false,
             ),
         )
         .await
@@ -3738,6 +4012,7 @@ mod tests {
                     attempt: Some(compaction_attempt),
                 },
                 config::CodexTransport::WebSocket,
+                false,
             )
             .await
         });

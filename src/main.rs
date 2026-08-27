@@ -4,7 +4,7 @@ use claude_code_proxy::{
     config, egress, logging,
     monitor::MonitorHandle,
     paths,
-    providers::codex::refresh_codex_reset_credits,
+    providers::codex::{maintain_codex_websocket_pool, refresh_codex_reset_credits},
     registry::{ANTHROPIC_STYLE_ALIASES, Registry},
     server::{self, ServerConfig},
     tui::{self, MonitorExit, MonitorUiConfig},
@@ -105,13 +105,15 @@ fn main() -> Result<()> {
             match select_serve_mode(std::io::stdout().is_terminal(), no_monitor) {
                 ServeMode::Plain => {
                     print_server_banner(&bind_address, effective_port, &registry);
-                    runtime
-                        .block_on(server::serve(ServerConfig {
-                            bind_address,
-                            port: effective_port,
-                            monitor: None,
-                        }))
-                        .map_err(|err| anyhow::anyhow!(err))
+                    let pool_maintenance_task = runtime.spawn(maintain_codex_websocket_pool());
+                    let server_result = runtime.block_on(server::serve(ServerConfig {
+                        bind_address,
+                        port: effective_port,
+                        monitor: None,
+                    }));
+                    pool_maintenance_task.abort();
+                    let _ = runtime.block_on(pool_maintenance_task);
+                    server_result.map_err(|err| anyhow::anyhow!(err))
                 }
                 ServeMode::Monitor => {
                     let _stderr_guard = logging::suppress_stderr();
@@ -126,6 +128,7 @@ fn main() -> Result<()> {
                     let egress_task = runtime.spawn(egress::refresh_codex_egress(monitor.clone()));
                     let reset_credits_task =
                         runtime.spawn(refresh_codex_reset_credits(monitor.clone()));
+                    let pool_maintenance_task = runtime.spawn(maintain_codex_websocket_pool());
                     let server_monitor = monitor.clone();
                     let server_task = runtime.spawn(async move {
                         let result =
@@ -149,17 +152,21 @@ fn main() -> Result<()> {
                     if matches!(&ui_result, Ok(MonitorExit::ForceQuit)) {
                         egress_task.abort();
                         reset_credits_task.abort();
+                        pool_maintenance_task.abort();
                         server_task.abort();
                         let _ = runtime.block_on(egress_task);
                         let _ = runtime.block_on(reset_credits_task);
+                        let _ = runtime.block_on(pool_maintenance_task);
                         let _ = runtime.block_on(server_task);
                         std::process::exit(130);
                     }
                     let server_result = runtime.block_on(server_task);
                     egress_task.abort();
                     reset_credits_task.abort();
+                    pool_maintenance_task.abort();
                     let _ = runtime.block_on(egress_task);
                     let _ = runtime.block_on(reset_credits_task);
+                    let _ = runtime.block_on(pool_maintenance_task);
                     let server_result = server_result?;
                     ui_result?;
                     server_result.map_err(|err| anyhow::anyhow!(err))

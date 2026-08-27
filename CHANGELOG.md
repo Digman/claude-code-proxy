@@ -5,7 +5,10 @@ description: Release notes for claude-code-proxy.
 
 ## Unreleased
 
-- Codex empty completions receive at most one corrective retry instead of up to ten, preventing a single request from multiplying subscription usage while preserving transient recovery.
+- Codex append-only WebSocket continuation uses fixed-size transcript fingerprints instead of retaining and capping full history, preserving safe delta requests for multi-megabyte contexts and empty deltas. Pooled sockets now expire from their last successful use rather than their creation time.
+- A single bounded maintenance task sends nonce-validated Ping/Pong keepalives to idle continuation sockets, preventing short proxy or upstream idle timeouts from forcing full-context retries without refreshing user LRU activity.
+- Non-append-only Codex continuation misses report bounded structural diagnostics—item counts, first mismatch index, item types, and coverage—without logging transcript content or fingerprints.
+- Codex empty completions receive at most one corrective retry instead of up to ten. A deterministic empty completion after an all-successful tool-result turn reuses the same continuation once and then becomes a valid `end_turn`; other empty completions still fail explicitly, preventing retry amplification without hiding tool errors.
 - The Codex Subscription usage panel shows available full-reset credits and their earliest known expiration without adding work to model requests.
 - Codex sessions can recover from retryable mid-stream network interruptions through Claude Code's built-in non-streaming fallback while a content block is still open. Completed tool calls are finalized instead of replayed, closed text blocks fail explicitly instead of being silently truncated, and Codex setup examples now leave recovery enabled.
 

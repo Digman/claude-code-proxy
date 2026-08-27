@@ -2,22 +2,91 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use sha2::{Digest, Sha256};
+
 use crate::request_identity::ConversationIdentity;
 
 use super::translate::request::{ResponsesInputItem, ResponsesRequest};
 
 const TTL_MS: u64 = 30 * 60 * 1000;
 const MAX_STATES: usize = 10_000;
-const MAX_OWNER_TRANSCRIPT_BYTES: u64 = 2_000_000;
-const MAX_TOTAL_TRANSCRIPT_BYTES: u64 = 20_000_000;
+const MAX_DIAGNOSTIC_ITEMS_PER_STATE: usize = 4_096;
+const MAX_DIAGNOSTIC_STATES: usize = 64;
+
+type Fingerprint = [u8; 32];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum InputItemKind {
+    AdditionalTools,
+    Message,
+    FunctionCall,
+    FunctionCallOutput,
+    Reasoning,
+    Compaction,
+    CompactionTrigger,
+}
+
+impl InputItemKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::AdditionalTools => "additional_tools",
+            Self::Message => "message",
+            Self::FunctionCall => "function_call",
+            Self::FunctionCallOutput => "function_call_output",
+            Self::Reasoning => "reasoning",
+            Self::Compaction => "compaction",
+            Self::CompactionTrigger => "compaction_trigger",
+        }
+    }
+}
+
+#[derive(Clone)]
+struct DiagnosticItem {
+    fingerprint: Fingerprint,
+    kind: InputItemKind,
+}
+
+#[derive(Clone)]
+enum TranscriptDiagnostics {
+    Full(Vec<DiagnosticItem>),
+    ItemLimitExceeded,
+    Evicted,
+}
+
+impl TranscriptDiagnostics {
+    fn coverage(&self) -> &'static str {
+        match self {
+            Self::Full(_) => "full",
+            Self::ItemLimitExceeded => "item_limit_exceeded",
+            Self::Evicted => "evicted",
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        matches!(self, Self::Full(_))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ContinuationMismatch {
+    pub(crate) mismatch_kind: &'static str,
+    pub(crate) expected_prefix_count: usize,
+    pub(crate) actual_input_count: usize,
+    pub(crate) first_mismatch_index: Option<usize>,
+    pub(crate) expected_item_type: Option<&'static str>,
+    pub(crate) actual_item_type: Option<&'static str>,
+    pub(crate) diagnostic_coverage: &'static str,
+}
 
 #[derive(Clone)]
 struct ContinuationState {
     response_id: String,
     socket_id: u64,
-    prompt_signature: String,
-    transcript: Vec<ResponsesInputItem>,
-    transcript_bytes: u64,
+    request_fingerprint: Fingerprint,
+    transcript_fingerprint: Fingerprint,
+    transcript_item_count: usize,
+    transcript_diagnostics: TranscriptDiagnostics,
     updated_at: u64,
 }
 
@@ -30,7 +99,6 @@ struct OwnerState {
 #[derive(Default)]
 struct ContinuationRegistry {
     owners: HashMap<ConversationIdentity, OwnerState>,
-    total_transcript_bytes: u64,
 }
 
 static REGISTRY: Mutex<Option<ContinuationRegistry>> = Mutex::new(None);
@@ -64,6 +132,7 @@ pub(crate) struct ContinuationReservation {
     candidate: ContinuationCandidate,
     owner: Option<ConversationIdentity>,
     origin_socket_id: Option<u64>,
+    mismatch: Option<ContinuationMismatch>,
 }
 
 impl ContinuationReservation {
@@ -76,6 +145,7 @@ impl ContinuationReservation {
             candidate,
             owner,
             origin_socket_id,
+            mismatch: None,
         }
     }
 
@@ -102,6 +172,15 @@ impl ContinuationReservation {
 
     pub(crate) fn candidate(&self) -> &ContinuationCandidate {
         &self.candidate
+    }
+
+    pub(crate) fn mismatch(&self) -> Option<&ContinuationMismatch> {
+        self.mismatch.as_ref()
+    }
+
+    fn with_mismatch(mut self, mismatch: ContinuationMismatch) -> Self {
+        self.mismatch = Some(mismatch);
+        self
     }
 
     pub(crate) fn owner(&self) -> Option<&ConversationIdentity> {
@@ -196,11 +275,6 @@ fn continuation_candidate_inner(
         let existing = registry.owners.remove(owner);
         let superseded_turn = existing.is_some();
         let state = existing.and_then(|owner| owner.continuation);
-        if let Some(state) = &state {
-            registry.total_transcript_bytes = registry
-                .total_transcript_bytes
-                .saturating_sub(state.transcript_bytes);
-        }
         registry.owners.insert(
             owner.clone(),
             OwnerState {
@@ -245,8 +319,20 @@ fn continuation_candidate_from_state(
         }
     };
 
-    let signature = prompt_signature(body);
-    if signature != state.prompt_signature {
+    let Some(request_fingerprint) = request_properties_fingerprint(body) else {
+        return ContinuationReservation::new(
+            ContinuationCandidate {
+                turn_id: Some(turn_id),
+                previous_response_id: None,
+                input_delta: None,
+                input_delta_count: body.input.len(),
+                disabled_reason: Some("fingerprint_failed".to_string()),
+            },
+            Some(owner.clone()),
+            None,
+        );
+    };
+    if request_fingerprint != state.request_fingerprint {
         return ContinuationReservation::new(
             ContinuationCandidate {
                 turn_id: Some(turn_id),
@@ -260,33 +346,28 @@ fn continuation_candidate_from_state(
         );
     }
 
-    let Some(suffix) = input_suffix_after_prefix(&body.input, &state.transcript) else {
-        return ContinuationReservation::new(
-            ContinuationCandidate {
-                turn_id: Some(turn_id),
-                previous_response_id: None,
-                input_delta: None,
-                input_delta_count: body.input.len(),
-                disabled_reason: Some("not_append_only".to_string()),
-            },
-            Some(owner.clone()),
-            None,
-        );
+    let suffix = match input_suffix_after_fingerprint(
+        &body.input,
+        state.transcript_item_count,
+        state.transcript_fingerprint,
+        &state.transcript_diagnostics,
+    ) {
+        Ok(suffix) => suffix,
+        Err(mismatch) => {
+            return ContinuationReservation::new(
+                ContinuationCandidate {
+                    turn_id: Some(turn_id),
+                    previous_response_id: None,
+                    input_delta: None,
+                    input_delta_count: body.input.len(),
+                    disabled_reason: Some("not_append_only".to_string()),
+                },
+                Some(owner.clone()),
+                None,
+            )
+            .with_mismatch(mismatch);
+        }
     };
-
-    if suffix.is_empty() {
-        return ContinuationReservation::new(
-            ContinuationCandidate {
-                turn_id: Some(turn_id),
-                previous_response_id: None,
-                input_delta: None,
-                input_delta_count: 0,
-                disabled_reason: Some("empty_delta".to_string()),
-            },
-            Some(owner.clone()),
-            None,
-        );
-    }
 
     ContinuationReservation::new(
         ContinuationCandidate {
@@ -345,23 +426,24 @@ pub(crate) fn record_continuation_for_owner(
             return;
         }
     };
-    let mut transcript: Vec<ResponsesInputItem> = request_body.input.clone();
-    transcript.extend_from_slice(output_items);
-
-    let transcript_json = serde_json::to_string(&transcript).unwrap_or_default();
-    let transcript_bytes = transcript_json.len() as u64;
-
-    if transcript_bytes > MAX_OWNER_TRANSCRIPT_BYTES {
+    let Some((transcript_fingerprint, transcript_item_count, transcript_diagnostics)) =
+        input_items_fingerprint_with_diagnostics(request_body.input.iter().chain(output_items))
+    else {
         abort_continuation_inner(Some(owner), Some(turn_id));
         return;
-    }
+    };
+    let Some(request_fingerprint) = request_properties_fingerprint(request_body) else {
+        abort_continuation_inner(Some(owner), Some(turn_id));
+        return;
+    };
 
     let state = ContinuationState {
         response_id,
         socket_id,
-        prompt_signature: prompt_signature(request_body),
-        transcript,
-        transcript_bytes,
+        request_fingerprint,
+        transcript_fingerprint,
+        transcript_item_count,
+        transcript_diagnostics,
         updated_at: now_ms(),
     };
 
@@ -375,13 +457,9 @@ pub(crate) fn record_continuation_for_owner(
     if owner_state.current_turn != turn_id {
         return;
     }
-    if let Some(existing) = owner_state.continuation.replace(state) {
-        registry.total_transcript_bytes = registry
-            .total_transcript_bytes
-            .saturating_sub(existing.transcript_bytes);
-    }
-    registry.total_transcript_bytes += transcript_bytes;
+    owner_state.continuation = Some(state);
     evict_oldest(registry);
+    trim_diagnostic_states(registry, owner);
 }
 
 #[deprecated(note = "use the owner-aware provider flow for typed conversation ownership")]
@@ -406,12 +484,8 @@ fn abort_continuation_inner(owner: Option<&ConversationIdentity>, turn_id: Optio
         .owners
         .get(owner)
         .is_some_and(|state| state.current_turn == turn_id)
-        && let Some(state) = registry.owners.remove(owner)
-        && let Some(continuation) = state.continuation
     {
-        registry.total_transcript_bytes = registry
-            .total_transcript_bytes
-            .saturating_sub(continuation.transcript_bytes);
+        registry.owners.remove(owner);
     }
 }
 
@@ -501,13 +575,20 @@ pub(crate) fn clear_continuation_for_owner(owner: Option<&ConversationIdentity>)
     let Some(registry) = guard.as_mut() else {
         return;
     };
-    if let Some(state) = registry.owners.remove(owner)
-        && let Some(continuation) = state.continuation
-    {
-        registry.total_transcript_bytes = registry
-            .total_transcript_bytes
-            .saturating_sub(continuation.transcript_bytes);
-    }
+    registry.owners.remove(owner);
+}
+
+pub(crate) fn continuation_origin_matches(owner: &ConversationIdentity, socket_id: u64) -> bool {
+    let now = now_ms();
+    let guard = REGISTRY.lock().unwrap();
+    guard
+        .as_ref()
+        .and_then(|registry| registry.owners.get(owner))
+        .and_then(|state| state.continuation.as_ref())
+        .is_some_and(|continuation| {
+            continuation.socket_id == socket_id
+                && now.saturating_sub(continuation.updated_at) <= TTL_MS
+        })
 }
 
 #[deprecated(note = "use the owner-aware test helper for typed conversation ownership")]
@@ -529,112 +610,326 @@ pub fn clear_all_continuations_for_tests() {
     *guard = None;
 }
 
-fn input_suffix_after_prefix(
+fn input_suffix_after_fingerprint(
     input: &[ResponsesInputItem],
-    prefix: &[ResponsesInputItem],
-) -> Option<Vec<ResponsesInputItem>> {
-    if prefix.len() > input.len() {
-        return None;
+    prefix_item_count: usize,
+    prefix_fingerprint: Fingerprint,
+    diagnostics: &TranscriptDiagnostics,
+) -> Result<Vec<ResponsesInputItem>, ContinuationMismatch> {
+    if prefix_item_count > input.len() {
+        let first_mismatch_index = input.len();
+        let expected_item_type = match diagnostics {
+            TranscriptDiagnostics::Full(items) => items
+                .get(first_mismatch_index)
+                .map(|item| item.kind.as_str()),
+            TranscriptDiagnostics::ItemLimitExceeded | TranscriptDiagnostics::Evicted => None,
+        };
+        return Err(ContinuationMismatch {
+            mismatch_kind: "input_shorter_than_transcript",
+            expected_prefix_count: prefix_item_count,
+            actual_input_count: input.len(),
+            first_mismatch_index: Some(first_mismatch_index),
+            expected_item_type,
+            actual_item_type: None,
+            diagnostic_coverage: diagnostics.coverage(),
+        });
     }
-    for i in 0..prefix.len() {
-        if !input_items_equivalent(&input[i], &prefix[i]) {
-            return None;
+
+    let mut first_item_mismatch = None;
+    let current_fingerprint = match diagnostics {
+        TranscriptDiagnostics::Full(expected_items)
+            if expected_items.len() == prefix_item_count =>
+        {
+            let mut hasher = Sha256::new();
+            for (index, (actual, expected)) in input[..prefix_item_count]
+                .iter()
+                .zip(expected_items)
+                .enumerate()
+            {
+                let Some(actual_fingerprint) = input_item_fingerprint(actual) else {
+                    return Err(ContinuationMismatch {
+                        mismatch_kind: "item_fingerprint_failed",
+                        expected_prefix_count: prefix_item_count,
+                        actual_input_count: input.len(),
+                        first_mismatch_index: Some(index),
+                        expected_item_type: Some(expected.kind.as_str()),
+                        actual_item_type: Some(input_item_kind(actual).as_str()),
+                        diagnostic_coverage: diagnostics.coverage(),
+                    });
+                };
+                hasher.update(actual_fingerprint);
+                if first_item_mismatch.is_none() && actual_fingerprint != expected.fingerprint {
+                    first_item_mismatch = Some((
+                        index,
+                        expected.kind.as_str(),
+                        input_item_kind(actual).as_str(),
+                    ));
+                }
+            }
+            let Ok(item_count) = u64::try_from(prefix_item_count) else {
+                return Err(ContinuationMismatch {
+                    mismatch_kind: "input_fingerprint_failed",
+                    expected_prefix_count: prefix_item_count,
+                    actual_input_count: input.len(),
+                    first_mismatch_index: None,
+                    expected_item_type: None,
+                    actual_item_type: None,
+                    diagnostic_coverage: diagnostics.coverage(),
+                });
+            };
+            hasher.update(item_count.to_be_bytes());
+            Some(hasher.finalize().into())
         }
+        TranscriptDiagnostics::Full(_)
+        | TranscriptDiagnostics::ItemLimitExceeded
+        | TranscriptDiagnostics::Evicted => {
+            input_items_fingerprint(input[..prefix_item_count].iter())
+        }
+    };
+    if current_fingerprint == Some(prefix_fingerprint) {
+        return Ok(input[prefix_item_count..].to_vec());
     }
-    Some(input[prefix.len()..].to_vec())
+
+    if let Some((index, expected_item_type, actual_item_type)) = first_item_mismatch {
+        return Err(ContinuationMismatch {
+            mismatch_kind: "item_fingerprint_mismatch",
+            expected_prefix_count: prefix_item_count,
+            actual_input_count: input.len(),
+            first_mismatch_index: Some(index),
+            expected_item_type: Some(expected_item_type),
+            actual_item_type: Some(actual_item_type),
+            diagnostic_coverage: diagnostics.coverage(),
+        });
+    }
+
+    Err(ContinuationMismatch {
+        mismatch_kind: if current_fingerprint.is_some() {
+            "aggregate_fingerprint_mismatch"
+        } else {
+            "input_fingerprint_failed"
+        },
+        expected_prefix_count: prefix_item_count,
+        actual_input_count: input.len(),
+        first_mismatch_index: None,
+        expected_item_type: None,
+        actual_item_type: None,
+        diagnostic_coverage: diagnostics.coverage(),
+    })
 }
 
-/// Compares two transcript items for continuation prefix purposes.
+fn input_items_fingerprint<'a>(
+    items: impl IntoIterator<Item = &'a ResponsesInputItem>,
+) -> Option<Fingerprint> {
+    let mut hasher = Sha256::new();
+    let mut item_count = 0_u64;
+    for item in items {
+        item_count = item_count.checked_add(1)?;
+        hasher.update(input_item_fingerprint(item)?);
+    }
+    hasher.update(item_count.to_be_bytes());
+    Some(hasher.finalize().into())
+}
+
+fn input_items_fingerprint_with_diagnostics<'a>(
+    items: impl IntoIterator<Item = &'a ResponsesInputItem>,
+) -> Option<(Fingerprint, usize, TranscriptDiagnostics)> {
+    let mut hasher = Sha256::new();
+    let mut item_count = 0_usize;
+    let mut diagnostics = Some(Vec::new());
+    for item in items {
+        item_count = item_count.checked_add(1)?;
+        let fingerprint = input_item_fingerprint(item)?;
+        hasher.update(fingerprint);
+        if let Some(items) = diagnostics.as_mut() {
+            if items.len() < MAX_DIAGNOSTIC_ITEMS_PER_STATE {
+                items.push(DiagnosticItem {
+                    fingerprint,
+                    kind: input_item_kind(item),
+                });
+            } else {
+                diagnostics = None;
+            }
+        }
+    }
+    hasher.update(u64::try_from(item_count).ok()?.to_be_bytes());
+    let diagnostics = diagnostics.map_or(
+        TranscriptDiagnostics::ItemLimitExceeded,
+        TranscriptDiagnostics::Full,
+    );
+    Some((hasher.finalize().into(), item_count, diagnostics))
+}
+
+fn input_item_kind(item: &ResponsesInputItem) -> InputItemKind {
+    match item {
+        ResponsesInputItem::AdditionalTools { .. } => InputItemKind::AdditionalTools,
+        ResponsesInputItem::Message { .. } => InputItemKind::Message,
+        ResponsesInputItem::FunctionCall { .. } => InputItemKind::FunctionCall,
+        ResponsesInputItem::FunctionCallOutput { .. } => InputItemKind::FunctionCallOutput,
+        ResponsesInputItem::Reasoning { .. } => InputItemKind::Reasoning,
+        ResponsesInputItem::Compaction { .. } => InputItemKind::Compaction,
+        ResponsesInputItem::CompactionTrigger => InputItemKind::CompactionTrigger,
+    }
+}
+
+/// Hashes transcript items according to continuation prefix semantics.
 ///
 /// `function_call.arguments` is a JSON string that is asymmetric across the two
 /// sides: the recorded transcript keeps the raw text the model streamed, while
-/// the next request re-serializes the client's parsed tool input (sorted keys,
-/// no whitespace). Compare those two as JSON values so a purely textual
-/// difference does not break an otherwise append-only prefix.
-fn input_items_equivalent(a: &ResponsesInputItem, b: &ResponsesInputItem) -> bool {
-    match (a, b) {
-        (
-            ResponsesInputItem::FunctionCall {
-                call_id: a_call_id,
-                name: a_name,
-                arguments: a_arguments,
-            },
-            ResponsesInputItem::FunctionCall {
-                call_id: b_call_id,
-                name: b_name,
-                arguments: b_arguments,
-            },
-        ) => {
-            a_call_id == b_call_id
-                && a_name == b_name
-                && (a_arguments == b_arguments
-                    || matches!(
-                        (
-                            serde_json::from_str::<serde_json::Value>(a_arguments),
-                            serde_json::from_str::<serde_json::Value>(b_arguments),
-                        ),
-                        (Ok(a_value), Ok(b_value)) if a_value == b_value
-                    ))
+/// the next request re-serializes the client's parsed tool input. Canonicalize
+/// valid JSON so key ordering and whitespace do not break an append-only prefix;
+/// malformed arguments retain exact-text semantics.
+fn input_item_fingerprint(item: &ResponsesInputItem) -> Option<Fingerprint> {
+    let mut hasher = Sha256::new();
+    match item {
+        ResponsesInputItem::FunctionCall {
+            call_id,
+            name,
+            arguments,
+        } => {
+            hash_bytes(&mut hasher, b"function_call");
+            hash_bytes(&mut hasher, call_id.as_bytes());
+            hash_bytes(&mut hasher, name.as_bytes());
+            match serde_json::from_str::<serde_json::Value>(arguments) {
+                Ok(value) => {
+                    hash_bytes(&mut hasher, b"arguments_json");
+                    hash_stable_json(&mut hasher, &value);
+                }
+                Err(_) => {
+                    hash_bytes(&mut hasher, b"arguments_raw");
+                    hash_bytes(&mut hasher, arguments.as_bytes());
+                }
+            }
         }
         _ => {
-            serde_json::to_value(a).unwrap_or_default()
-                == serde_json::to_value(b).unwrap_or_default()
+            hash_bytes(&mut hasher, b"serialized_item");
+            let value = serde_json::to_value(item).ok()?;
+            hash_stable_json(&mut hasher, &value);
         }
     }
+    Some(hasher.finalize().into())
 }
 
-fn prompt_signature(body: &ResponsesRequest) -> String {
-    let value = serde_json::to_value(body).unwrap_or_default();
-    let obj = match value.as_object() {
-        Some(o) => o,
-        None => return String::new(),
-    };
-    let mut entries: Vec<(&String, &serde_json::Value)> =
-        obj.iter().filter(|(k, _)| *k != "input").collect();
-    entries.sort_by_key(|(a, _)| *a);
-    let mut sig = String::from("{");
-    for (i, (key, val)) in entries.iter().enumerate() {
-        if i > 0 {
-            sig.push(',');
-        }
-        sig.push_str(&format!("\"{}\":{}", key, stable_json(val)));
-    }
-    sig.push('}');
-    sig
+fn request_properties_fingerprint(body: &ResponsesRequest) -> Option<Fingerprint> {
+    let ResponsesRequest {
+        model,
+        instructions,
+        input: _,
+        tools,
+        tool_choice,
+        store,
+        stream,
+        parallel_tool_calls,
+        include,
+        client_metadata,
+        service_tier,
+        prompt_cache_key,
+        text,
+        reasoning,
+    } = body;
+    let properties = (
+        model,
+        instructions,
+        tools,
+        tool_choice,
+        store,
+        stream,
+        parallel_tool_calls,
+        include,
+        client_metadata,
+        service_tier,
+        prompt_cache_key,
+        text,
+        reasoning,
+    );
+    let value = serde_json::to_value(properties).ok()?;
+    let mut hasher = Sha256::new();
+    hash_stable_json(&mut hasher, &value);
+    Some(hasher.finalize().into())
 }
 
-fn stable_json(value: &serde_json::Value) -> String {
+fn hash_stable_json(hasher: &mut Sha256, value: &serde_json::Value) {
     match value {
-        serde_json::Value::Null => "null".to_string(),
-        serde_json::Value::Bool(b) => b.to_string(),
-        serde_json::Value::Number(n) => n.to_string(),
-        serde_json::Value::String(s) => serde_json::to_string(s).unwrap_or_default(),
-        serde_json::Value::Array(arr) => {
-            let items: Vec<String> = arr.iter().map(stable_json).collect();
-            format!("[{}]", items.join(","))
+        serde_json::Value::Null => hasher.update([0]),
+        serde_json::Value::Bool(false) => hasher.update([1]),
+        serde_json::Value::Bool(true) => hasher.update([2]),
+        serde_json::Value::Number(number) => {
+            hasher.update([3]);
+            hash_bytes(hasher, number.to_string().as_bytes());
         }
-        serde_json::Value::Object(obj) => {
-            let mut entries: Vec<(&String, &serde_json::Value)> = obj.iter().collect();
-            entries.sort_by_key(|(a, _)| *a);
-            let items: Vec<String> = entries
-                .iter()
-                .map(|(k, v)| {
-                    format!(
-                        "{}:{}",
-                        serde_json::to_string(k).unwrap_or_default(),
-                        stable_json(v)
-                    )
-                })
-                .collect();
-            format!("{{{}}}", items.join(","))
+        serde_json::Value::String(string) => {
+            hasher.update([4]);
+            hash_bytes(hasher, string.as_bytes());
+        }
+        serde_json::Value::Array(items) => {
+            hasher.update([5]);
+            hasher.update((items.len() as u64).to_be_bytes());
+            for item in items {
+                hash_stable_json(hasher, item);
+            }
+        }
+        serde_json::Value::Object(object) => {
+            hasher.update([6]);
+            hasher.update((object.len() as u64).to_be_bytes());
+            let mut entries: Vec<_> = object.iter().collect();
+            entries.sort_by_key(|(key, _)| *key);
+            for (key, value) in entries {
+                hash_bytes(hasher, key.as_bytes());
+                hash_stable_json(hasher, value);
+            }
+        }
+    }
+}
+
+fn hash_bytes(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_be_bytes());
+    hasher.update(bytes);
+}
+
+fn trim_diagnostic_states(
+    registry: &mut ContinuationRegistry,
+    protected_owner: &ConversationIdentity,
+) {
+    let full_count = registry
+        .owners
+        .values()
+        .filter(|state| {
+            state
+                .continuation
+                .as_ref()
+                .is_some_and(|continuation| continuation.transcript_diagnostics.is_full())
+        })
+        .count();
+    let excess = full_count.saturating_sub(MAX_DIAGNOSTIC_STATES);
+    if excess == 0 {
+        return;
+    }
+
+    let mut candidates = registry
+        .owners
+        .iter()
+        .filter(|(owner, state)| {
+            *owner != protected_owner
+                && state
+                    .continuation
+                    .as_ref()
+                    .is_some_and(|continuation| continuation.transcript_diagnostics.is_full())
+        })
+        .map(|(owner, state)| (owner.clone(), state.updated_at))
+        .collect::<Vec<_>>();
+    candidates.sort_unstable_by_key(|(_, updated_at)| *updated_at);
+    for (owner, _) in candidates.into_iter().take(excess) {
+        if let Some(continuation) = registry
+            .owners
+            .get_mut(&owner)
+            .and_then(|state| state.continuation.as_mut())
+        {
+            continuation.transcript_diagnostics = TranscriptDiagnostics::Evicted;
         }
     }
 }
 
 fn evict_oldest(registry: &mut ContinuationRegistry) {
-    while registry.owners.len() > MAX_STATES
-        || registry.total_transcript_bytes > MAX_TOTAL_TRANSCRIPT_BYTES
-    {
+    while registry.owners.len() > MAX_STATES {
         let owner = registry
             .owners
             .iter()
@@ -643,13 +938,7 @@ fn evict_oldest(registry: &mut ContinuationRegistry) {
         let Some(owner) = owner else {
             break;
         };
-        if let Some(state) = registry.owners.remove(&owner)
-            && let Some(continuation) = state.continuation
-        {
-            registry.total_transcript_bytes = registry
-                .total_transcript_bytes
-                .saturating_sub(continuation.transcript_bytes);
-        }
+        registry.owners.remove(&owner);
     }
 }
 
@@ -1085,6 +1374,18 @@ mod tests {
             Some("not_append_only")
         );
         assert_eq!(reservation.candidate().previous_response_id, None);
+        assert_eq!(
+            reservation.mismatch(),
+            Some(&ContinuationMismatch {
+                mismatch_kind: "item_fingerprint_mismatch",
+                expected_prefix_count: 2,
+                actual_input_count: 3,
+                first_mismatch_index: Some(1),
+                expected_item_type: Some("function_call"),
+                actual_item_type: Some("function_call"),
+                diagnostic_coverage: "full",
+            })
+        );
     }
 
     #[test]
@@ -1138,28 +1439,228 @@ mod tests {
     }
 
     #[test]
-    fn input_items_equivalent_compares_arguments_as_json() {
-        assert!(input_items_equivalent(
-            &function_call("call_1", "Edit", "{\"a\": 1}"),
-            &function_call("call_1", "Edit", "{\"a\":1}"),
-        ));
-        assert!(!input_items_equivalent(
-            &function_call("call_1", "Edit", "{\"a\":1}"),
-            &function_call("call_1", "Edit", "{not json"),
-        ));
-        assert!(!input_items_equivalent(
-            &function_call("call_1", "Edit", "{\"a\":1}"),
-            &function_call("call_2", "Edit", "{\"a\":1}"),
-        ));
-        assert!(!input_items_equivalent(
-            &function_call("call_1", "Edit", "{\"a\":1}"),
-            &function_call("call_1", "Write", "{\"a\":1}"),
-        ));
-        assert!(input_items_equivalent(&input("one"), &input("one")));
-        assert!(!input_items_equivalent(&input("one"), &input("two")));
-        assert!(!input_items_equivalent(
-            &input("one"),
-            &function_call("call_1", "Edit", "{\"a\":1}"),
+    fn shorter_input_reports_first_missing_item_without_content() {
+        let _registry_guard = lock_registry();
+        let owner = main_owner("session-shorter");
+        let request = request_with_input(vec![input("one")], None);
+        record_with_output_items(
+            &owner,
+            &request,
+            "resp_1",
+            &[function_call("call_1", "Read", "{}")],
+        );
+
+        let reservation = continuation_candidate_for_owner(Some(&owner), &request, true);
+        assert_eq!(
+            reservation.candidate().disabled_reason.as_deref(),
+            Some("not_append_only")
+        );
+        assert_eq!(
+            reservation.mismatch(),
+            Some(&ContinuationMismatch {
+                mismatch_kind: "input_shorter_than_transcript",
+                expected_prefix_count: 2,
+                actual_input_count: 1,
+                first_mismatch_index: Some(1),
+                expected_item_type: Some("function_call"),
+                actual_item_type: None,
+                diagnostic_coverage: "full",
+            })
+        );
+    }
+
+    #[test]
+    fn oversized_diagnostic_transcript_keeps_aggregate_continuation_guard() {
+        let _registry_guard = lock_registry();
+        let owner = main_owner("session-diagnostic-limit");
+        let items = (0..=MAX_DIAGNOSTIC_ITEMS_PER_STATE)
+            .map(|index| input(&format!("item-{index}")))
+            .collect::<Vec<_>>();
+        let request = request_with_input(items, None);
+        start_and_record(&owner, &request, "resp_1");
+
+        let mut changed = request.clone();
+        changed.input[0] = input("changed");
+        let reservation = continuation_candidate_for_owner(Some(&owner), &changed, true);
+        assert_eq!(
+            reservation.candidate().disabled_reason.as_deref(),
+            Some("not_append_only")
+        );
+        assert_eq!(
+            reservation.mismatch(),
+            Some(&ContinuationMismatch {
+                mismatch_kind: "aggregate_fingerprint_mismatch",
+                expected_prefix_count: MAX_DIAGNOSTIC_ITEMS_PER_STATE + 1,
+                actual_input_count: MAX_DIAGNOSTIC_ITEMS_PER_STATE + 1,
+                first_mismatch_index: None,
+                expected_item_type: None,
+                actual_item_type: None,
+                diagnostic_coverage: "item_limit_exceeded",
+            })
+        );
+    }
+
+    #[test]
+    fn diagnostic_state_budget_never_evicts_continuation_state() {
+        let _registry_guard = lock_registry();
+        let request = request_with_input(vec![input("one")], None);
+        for index in 0..=MAX_DIAGNOSTIC_STATES {
+            start_and_record(
+                &main_owner(&format!("session-{index}")),
+                &request,
+                &format!("resp-{index}"),
+            );
+        }
+
+        let guard = REGISTRY.lock().unwrap();
+        let registry = guard.as_ref().unwrap();
+        assert_eq!(registry.owners.len(), MAX_DIAGNOSTIC_STATES + 1);
+        assert!(
+            registry
+                .owners
+                .values()
+                .all(|state| state.continuation.is_some())
+        );
+        let full_count = registry
+            .owners
+            .values()
+            .filter(|state| {
+                state
+                    .continuation
+                    .as_ref()
+                    .is_some_and(|continuation| continuation.transcript_diagnostics.is_full())
+            })
+            .count();
+        let evicted_count = registry
+            .owners
+            .values()
+            .filter(|state| {
+                state.continuation.as_ref().is_some_and(|continuation| {
+                    matches!(
+                        continuation.transcript_diagnostics,
+                        TranscriptDiagnostics::Evicted
+                    )
+                })
+            })
+            .count();
+        let evicted_owner = registry
+            .owners
+            .iter()
+            .find(|(_, state)| {
+                state.continuation.as_ref().is_some_and(|continuation| {
+                    matches!(
+                        continuation.transcript_diagnostics,
+                        TranscriptDiagnostics::Evicted
+                    )
+                })
+            })
+            .map(|(owner, _)| owner.clone())
+            .unwrap();
+        assert_eq!(full_count, MAX_DIAGNOSTIC_STATES);
+        assert_eq!(evicted_count, 1);
+        drop(guard);
+
+        let changed = request_with_input(vec![input("changed")], None);
+        let reservation = continuation_candidate_for_owner(Some(&evicted_owner), &changed, true);
+        assert_eq!(
+            reservation.mismatch(),
+            Some(&ContinuationMismatch {
+                mismatch_kind: "aggregate_fingerprint_mismatch",
+                expected_prefix_count: 1,
+                actual_input_count: 1,
+                first_mismatch_index: None,
+                expected_item_type: None,
+                actual_item_type: None,
+                diagnostic_coverage: "evicted",
+            })
+        );
+    }
+
+    #[test]
+    fn input_item_fingerprints_compare_arguments_as_json() {
+        assert_eq!(
+            input_item_fingerprint(&function_call("call_1", "Edit", "{\"a\": 1}")),
+            input_item_fingerprint(&function_call("call_1", "Edit", "{\"a\":1}")),
+        );
+        assert_ne!(
+            input_item_fingerprint(&function_call("call_1", "Edit", "{\"a\":1}")),
+            input_item_fingerprint(&function_call("call_1", "Edit", "{not json")),
+        );
+        assert_ne!(
+            input_item_fingerprint(&function_call("call_1", "Edit", "{\"a\":1}")),
+            input_item_fingerprint(&function_call("call_2", "Edit", "{\"a\":1}")),
+        );
+        assert_ne!(
+            input_item_fingerprint(&function_call("call_1", "Edit", "{\"a\":1}")),
+            input_item_fingerprint(&function_call("call_1", "Write", "{\"a\":1}")),
+        );
+        assert_eq!(
+            input_item_fingerprint(&input("one")),
+            input_item_fingerprint(&input("one")),
+        );
+        assert_ne!(
+            input_item_fingerprint(&input("one")),
+            input_item_fingerprint(&input("two")),
+        );
+        assert_ne!(
+            input_item_fingerprint(&input("one")),
+            input_item_fingerprint(&function_call("call_1", "Edit", "{\"a\":1}")),
+        );
+    }
+
+    #[test]
+    fn unchanged_input_uses_empty_continuation_delta() {
+        let _registry_guard = lock_registry();
+        let owner = main_owner("session-empty-delta");
+        let request = request_with_input(vec![input("one")], None);
+        start_and_record(&owner, &request, "resp_1");
+
+        let reservation = continuation_candidate_for_owner(Some(&owner), &request, true);
+        assert_eq!(reservation.candidate().disabled_reason, None);
+        assert_eq!(
+            reservation.candidate().previous_response_id.as_deref(),
+            Some("resp_1")
+        );
+        assert_eq!(reservation.candidate().input_delta_count, 0);
+        assert!(
+            reservation
+                .candidate()
+                .input_delta
+                .as_ref()
+                .is_some_and(Vec::is_empty)
+        );
+    }
+
+    #[test]
+    fn multi_megabyte_transcript_keeps_continuation_state() {
+        let _registry_guard = lock_registry();
+        let owner = main_owner("session-large-transcript");
+        let request = request_with_input(vec![input(&"x".repeat(3_000_000))], None);
+        start_and_record(&owner, &request, "resp_large");
+        assert!(has_continuation_for_owner_for_tests(&owner));
+
+        let mut next_input = request.input.clone();
+        next_input.push(input("delta"));
+        let next = request_with_input(next_input, None);
+        let reservation = continuation_candidate_for_owner(Some(&owner), &next, true);
+
+        assert_eq!(reservation.candidate().disabled_reason, None);
+        assert_eq!(
+            reservation.candidate().previous_response_id.as_deref(),
+            Some("resp_large")
+        );
+        assert_eq!(reservation.candidate().input_delta_count, 1);
+        let delta = reservation.candidate().input_delta.as_ref().unwrap();
+        assert_eq!(delta.len(), 1);
+        assert!(matches!(
+            &delta[0],
+            ResponsesInputItem::Message { role, content }
+                if role == "user"
+                    && matches!(
+                        content.as_slice(),
+                        [super::super::translate::request::ResponsesContentPart::InputText { text }]
+                            if text == "delta"
+                    )
         ));
     }
 }

@@ -1204,6 +1204,38 @@ fn empty_message_completion_sse() -> Vec<u8> {
     .to_vec()
 }
 
+fn successful_tool_result_tail_body(stream: bool, is_error: bool, mixed_text: bool) -> Value {
+    let mut result_blocks = vec![json!({
+        "type": "tool_result",
+        "tool_use_id": "tool-1",
+        "content": "sent",
+        "is_error": is_error
+    })];
+    if mixed_text {
+        result_blocks.push(json!({"type": "text", "text": "continue"}));
+    }
+    json!({
+        "model": "gpt-5.5",
+        "max_tokens": 64,
+        "stream": stream,
+        "tools": [{
+            "name": "reply",
+            "description": "send a reply",
+            "input_schema": {"type": "object", "properties": {}}
+        }],
+        "messages": [
+            {"role": "user", "content": "ping"},
+            {"role": "assistant", "content": [{
+                "type": "tool_use",
+                "id": "tool-1",
+                "name": "reply",
+                "input": {}
+            }]},
+            {"role": "user", "content": result_blocks}
+        ]
+    })
+}
+
 fn buffered_success_sse(text: &str) -> Vec<u8> {
     format!(
         concat!(
@@ -1394,6 +1426,118 @@ async fn smoke_codex_http_empty_completions_exhaust_to_service_unavailable() {
         2,
         "empty completion must stop after one corrective retry"
     );
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn smoke_codex_http_accepts_repeated_empty_after_successful_tool_results() {
+    let _guard = env_lock();
+    let _delay_guard = ZeroRetryDelayGuard::enable();
+    let config = TempDir::new().unwrap();
+    write_auth(config.path(), "codex");
+
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let upstream = spawn_http_upstream({
+        let attempts = attempts.clone();
+        move |_body: Value| {
+            attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            empty_completion_sse()
+        }
+    })
+    .await;
+
+    let _config_env = EnvGuard::set("CCP_CONFIG_DIR", config.path());
+    let _base_url_env = EnvGuard::set("CCP_CODEX_BASE_URL", &upstream);
+    let _transport_env = EnvGuard::set("CCP_CODEX_TRANSPORT", "http");
+
+    let response = call_messages_body(successful_tool_result_tail_body(false, false, false)).await;
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body_text = String::from_utf8_lossy(&body);
+
+    assert_eq!(status, StatusCode::OK, "body: {body_text}");
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["content"], json!([]));
+    assert_eq!(value["stop_reason"], "end_turn");
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn smoke_codex_http_stream_accepts_repeated_empty_after_successful_tool_results() {
+    let _guard = env_lock();
+    let _delay_guard = ZeroRetryDelayGuard::enable();
+    let config = TempDir::new().unwrap();
+    write_auth(config.path(), "codex");
+
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let upstream = spawn_http_upstream({
+        let attempts = attempts.clone();
+        move |_body: Value| {
+            attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            empty_completion_sse()
+        }
+    })
+    .await;
+
+    let _config_env = EnvGuard::set("CCP_CONFIG_DIR", config.path());
+    let _base_url_env = EnvGuard::set("CCP_CODEX_BASE_URL", &upstream);
+    let _transport_env = EnvGuard::set("CCP_CODEX_TRANSPORT", "http");
+
+    let response = call_messages_body(successful_tool_result_tail_body(true, false, false)).await;
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body_text = String::from_utf8_lossy(&body);
+
+    assert_eq!(status, StatusCode::OK, "body: {body_text}");
+    assert!(
+        body_text.contains("event: message_stop"),
+        "accepted empty stream must terminate cleanly: {body_text}"
+    );
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn smoke_codex_http_rejects_empty_after_error_or_mixed_tool_results() {
+    let _guard = env_lock();
+    let _delay_guard = ZeroRetryDelayGuard::enable();
+    let config = TempDir::new().unwrap();
+    write_auth(config.path(), "codex");
+
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let upstream = spawn_http_upstream({
+        let attempts = attempts.clone();
+        move |_body: Value| {
+            attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            empty_completion_sse()
+        }
+    })
+    .await;
+
+    let _config_env = EnvGuard::set("CCP_CONFIG_DIR", config.path());
+    let _base_url_env = EnvGuard::set("CCP_CODEX_BASE_URL", &upstream);
+    let _transport_env = EnvGuard::set("CCP_CODEX_TRANSPORT", "http");
+
+    for body in [
+        successful_tool_result_tail_body(false, true, false),
+        successful_tool_result_tail_body(false, false, true),
+    ] {
+        let response = call_messages_body(body).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let response_body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&response_body)
+                .contains("Codex completed without producing output")
+        );
+    }
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 4);
 }
 
 #[allow(clippy::await_holding_lock)]

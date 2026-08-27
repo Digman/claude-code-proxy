@@ -268,6 +268,35 @@ impl PendingRequest {
         self.captured
     }
 
+    async fn respond_empty(self, response_id: &str) -> CapturedRequest {
+        let (acknowledged, acknowledgement) = oneshot::channel();
+        self.outcome
+            .send(MockOutcome::RawEvent {
+                event: json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": response_id,
+                        "status": "completed",
+                        "incomplete_details": null,
+                        "output": [],
+                        "usage": {"input_tokens": 5, "output_tokens": 0}
+                    }
+                }),
+                acknowledged,
+            })
+            .unwrap_or_else(|_| {
+                panic!(
+                    "upstream socket closed before sending an empty completion on socket {}",
+                    self.captured.socket_ordinal
+                )
+            });
+        tokio::time::timeout(REQUEST_TIMEOUT, acknowledgement)
+            .await
+            .expect("mock empty-completion acknowledgement timed out")
+            .expect("mock empty-completion acknowledgement sender dropped");
+        self.captured
+    }
+
     async fn respond_rate_limited(self) -> CapturedRequest {
         let (acknowledged, acknowledgement) = oneshot::channel();
         self.outcome
@@ -2107,6 +2136,174 @@ async fn tool_turn_with_noncanonical_arguments_continues_with_delta() {
     );
     assert_eq!(delta[0]["type"], "function_call_output");
     assert_eq!(delta[0]["call_id"], call_id.as_str());
+    assert_eq!(harness.upstream.snapshot().len(), 2);
+    harness.shutdown().await;
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_empty_tool_result_reuses_delta_and_origin_socket() {
+    let _environment_lock = env_lock();
+    let mut harness = TestHarness::start().await;
+    let case = unique("tool-empty-retry");
+    let session = tagged(&case, "session");
+    let headers = IdentityHeaders::main(&session);
+    let first_prompt = tagged(&case, "prompt-1");
+    let first_response = tagged(&case, "resp-1");
+    let call_id = tagged(&case, "call-1");
+
+    let tool_request = harness.start_request(
+        messages_body(false, vec![message("user", &first_prompt)]),
+        headers.clone(),
+    );
+    let tool_pending = harness.pending(&first_prompt, &headers).await;
+    let first_capture = tool_pending
+        .respond_with_function_call(
+            &first_response,
+            FunctionCallReply {
+                call_id: call_id.clone(),
+                name: "reply".to_string(),
+                arguments: r#"{"text":"done"}"#.to_string(),
+            },
+        )
+        .await;
+    let tool_response = tokio::time::timeout(REQUEST_TIMEOUT, tool_request)
+        .await
+        .expect("downstream tool request timed out")
+        .expect("downstream tool request failed");
+    assert_eq!(tool_response.status, StatusCode::OK);
+
+    let second_request = harness.start_request(
+        messages_body(
+            false,
+            vec![
+                message("user", &first_prompt),
+                json!({
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": call_id,
+                        "name": "reply",
+                        "input": {"text": "done"}
+                    }]
+                }),
+                json!({
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": call_id,
+                        "content": "sent"
+                    }]
+                }),
+            ],
+        ),
+        headers.clone(),
+    );
+
+    let first_empty = harness.upstream.next_any_request(Some(&session)).await;
+    assert_eq!(
+        first_empty.captured.previous_response_id(),
+        Some(first_response.as_str())
+    );
+    assert_eq!(
+        first_empty.captured.socket_ordinal,
+        first_capture.socket_ordinal
+    );
+    assert_eq!(
+        first_empty.captured.body["input"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        first_empty.captured.body["input"][0]["type"],
+        "function_call_output"
+    );
+    let first_empty_capture = first_empty
+        .respond_empty(&tagged(&case, "resp-empty-1"))
+        .await;
+
+    let second_empty = harness.upstream.next_any_request(Some(&session)).await;
+    assert_eq!(
+        second_empty.captured.previous_response_id(),
+        Some(first_response.as_str())
+    );
+    assert_eq!(
+        second_empty.captured.socket_ordinal,
+        first_capture.socket_ordinal
+    );
+    assert_eq!(
+        second_empty.captured.body["input"],
+        first_empty_capture.body["input"]
+    );
+    second_empty
+        .respond_empty(&tagged(&case, "resp-empty-2"))
+        .await;
+
+    let response = tokio::time::timeout(REQUEST_TIMEOUT, second_request)
+        .await
+        .expect("downstream empty end-turn request timed out")
+        .expect("downstream empty end-turn request failed");
+    assert_eq!(response.status, StatusCode::OK, "body: {}", response.body);
+    let body: Value = serde_json::from_str(&response.body).unwrap();
+    assert_eq!(body["content"], json!([]));
+    assert_eq!(body["stop_reason"], "end_turn");
+    assert_eq!(harness.upstream.snapshot().len(), 3);
+    harness.shutdown().await;
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_megabyte_history_continues_with_only_the_new_delta() {
+    let _environment_lock = env_lock();
+    let mut harness = TestHarness::start().await;
+    let case = unique("large-history");
+    let session = tagged(&case, "session");
+    let headers = IdentityHeaders::main(&session);
+    let marker = tagged(&case, "prompt");
+    let first_prompt = format!("{marker}:{}", "x".repeat(3_000_000));
+    let first_reply = tagged(&case, "reply-1");
+    let second_prompt = tagged(&case, "prompt-2");
+
+    let first_capture = harness
+        .round_trip(
+            messages_body(false, vec![message("user", &first_prompt)]),
+            headers.clone(),
+            &first_prompt,
+            &tagged(&case, "resp-1"),
+            &first_reply,
+        )
+        .await;
+    assert!(first_capture.previous_response_id().is_none());
+
+    let second_capture = harness
+        .round_trip(
+            messages_body(
+                false,
+                vec![
+                    message("user", &first_prompt),
+                    message("assistant", &first_reply),
+                    message("user", &second_prompt),
+                ],
+            ),
+            headers,
+            &second_prompt,
+            &tagged(&case, "resp-2"),
+            &tagged(&case, "reply-2"),
+        )
+        .await;
+
+    assert_eq!(
+        second_capture.previous_response_id(),
+        Some(tagged(&case, "resp-1").as_str())
+    );
+    assert_eq!(second_capture.socket_ordinal, first_capture.socket_ordinal);
+    let delta = second_capture.body["input"].as_array().unwrap();
+    assert_eq!(
+        delta.len(),
+        1,
+        "large history should stay out of the delta request"
+    );
+    assert_eq!(delta[0]["role"], "user");
+    assert_eq!(delta[0]["content"][0]["text"], second_prompt);
     assert_eq!(harness.upstream.snapshot().len(), 2);
     harness.shutdown().await;
 }

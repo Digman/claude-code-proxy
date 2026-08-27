@@ -50,6 +50,10 @@ pub(super) const WEBSOCKET_STREAM_TRANSPORT_ERROR_DETAIL: &str = "websocket_stre
 pub(super) const WEBSOCKET_PROXY_TUNNEL_REJECTED_DETAIL: &str = "websocket_proxy_tunnel_rejected";
 
 const POOL_IDLE_TTL_MS: u64 = 30 * 60 * 1000;
+const POOL_IDLE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const POOL_IDLE_KEEPALIVE_TIMEOUT_MS: u64 = 3_000;
+const MAX_IDLE_KEEPALIVES_PER_TICK: usize = 64;
+const MAX_CONCURRENT_IDLE_KEEPALIVES: usize = 8;
 const MAX_POOL_ENTRIES: usize = 10_000;
 const POOL_CONNECT_CLEANUP_THRESHOLD: usize = 50;
 const POOL_CONNECT_CLEANUP_TARGET: usize = 40;
@@ -352,22 +356,28 @@ impl std::fmt::Display for CodexWebSocketError {
 struct PoolEntry {
     ws: Arc<AsyncMutex<CodexWebSocketStream>>,
     socket_id: u64,
-    created_at: u64,
-    last_activity: AtomicU64,
+    last_used_at_ms: AtomicU64,
+    last_keepalive_at_ms: AtomicU64,
+    lru_sequence: AtomicU64,
 }
 
 impl PoolEntry {
     fn new(ws: CodexWebSocketStream) -> Self {
+        let now = now_ms();
         Self {
             ws: Arc::new(AsyncMutex::new(ws)),
             socket_id: next_monotonic_nonzero(&NEXT_SOCKET_ID, "WebSocket ID"),
-            created_at: now_ms(),
-            last_activity: AtomicU64::new(next_pool_activity()),
+            last_used_at_ms: AtomicU64::new(now),
+            last_keepalive_at_ms: AtomicU64::new(now),
+            lru_sequence: AtomicU64::new(next_pool_activity()),
         }
     }
 
     fn touch(&self) {
-        self.last_activity
+        let now = now_ms();
+        self.last_used_at_ms.store(now, Ordering::Relaxed);
+        self.last_keepalive_at_ms.store(now, Ordering::Relaxed);
+        self.lru_sequence
             .fetch_max(next_pool_activity(), Ordering::Relaxed);
     }
 }
@@ -564,7 +574,9 @@ fn pool_insert_if_vacant_or_same(owner: ConversationIdentity, entry: Arc<PoolEnt
         guard.remove(&oldest_owner);
     }
     let now = now_ms();
-    guard.retain(|_, pooled| now.saturating_sub(pooled.created_at) < POOL_IDLE_TTL_MS);
+    guard.retain(|_, pooled| {
+        now.saturating_sub(pooled.last_used_at_ms.load(Ordering::Relaxed)) < POOL_IDLE_TTL_MS
+    });
     guard.insert(owner, entry);
     true
 }
@@ -581,7 +593,9 @@ fn pool_insert(owner: ConversationIdentity, entry: Arc<PoolEntry>) {
     }
     // Evict expired entries
     let now = now_ms();
-    guard.retain(|_, entry| now.saturating_sub(entry.created_at) < POOL_IDLE_TTL_MS);
+    guard.retain(|_, entry| {
+        now.saturating_sub(entry.last_used_at_ms.load(Ordering::Relaxed)) < POOL_IDLE_TTL_MS
+    });
     guard.insert(owner, entry);
 }
 
@@ -596,7 +610,7 @@ fn cleanup_pool_before_connect() {
         let mut candidates: Vec<_> = guard
             .iter()
             .filter(|(_, entry)| Arc::strong_count(entry) == 1)
-            .map(|(owner, entry)| (owner.clone(), entry.last_activity.load(Ordering::Relaxed)))
+            .map(|(owner, entry)| (owner.clone(), entry.lru_sequence.load(Ordering::Relaxed)))
             .collect();
         candidates.sort_unstable_by_key(|(_, activity)| *activity);
         candidates
@@ -606,6 +620,120 @@ fn cleanup_pool_before_connect() {
             .collect::<Vec<_>>()
     };
     drop(removed);
+}
+
+struct IdleKeepaliveCandidate {
+    owner: ConversationIdentity,
+    entry: Arc<PoolEntry>,
+    idle_ms: u64,
+    last_keepalive_at_ms: u64,
+    checked_at_ms: u64,
+}
+
+pub async fn maintain_codex_websocket_pool() {
+    let mut interval = tokio::time::interval(POOL_IDLE_KEEPALIVE_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    interval.tick().await;
+    loop {
+        interval.tick().await;
+        maintain_idle_pool_once().await;
+    }
+}
+
+async fn maintain_idle_pool_once() {
+    maintain_idle_pool_once_at(now_ms()).await;
+}
+
+async fn maintain_idle_pool_once_at(now: u64) {
+    let interval_ms = u64::try_from(POOL_IDLE_KEEPALIVE_INTERVAL.as_millis()).unwrap_or(u64::MAX);
+    let mut candidates = {
+        let mut guard = WS_POOL.lock().unwrap();
+        guard.retain(|_, entry| {
+            now.saturating_sub(entry.last_used_at_ms.load(Ordering::Relaxed)) < POOL_IDLE_TTL_MS
+        });
+        guard
+            .iter()
+            .filter_map(|(owner, entry)| {
+                let last_used_at_ms = entry.last_used_at_ms.load(Ordering::Relaxed);
+                let last_keepalive_at_ms = entry.last_keepalive_at_ms.load(Ordering::Relaxed);
+                let idle_ms = now.saturating_sub(last_used_at_ms);
+                let keepalive_elapsed_ms = now.saturating_sub(last_keepalive_at_ms);
+                (idle_ms >= interval_ms && keepalive_elapsed_ms >= interval_ms).then(|| {
+                    IdleKeepaliveCandidate {
+                        owner: owner.clone(),
+                        entry: entry.clone(),
+                        idle_ms,
+                        last_keepalive_at_ms,
+                        checked_at_ms: now,
+                    }
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    candidates.retain(|candidate| {
+        super::continuation::continuation_origin_matches(
+            &candidate.owner,
+            candidate.entry.socket_id,
+        )
+    });
+    candidates.sort_unstable_by_key(|candidate| candidate.last_keepalive_at_ms);
+    candidates.truncate(MAX_IDLE_KEEPALIVES_PER_TICK);
+
+    futures_util::stream::iter(candidates)
+        .for_each_concurrent(MAX_CONCURRENT_IDLE_KEEPALIVES, maintain_idle_pool_entry)
+        .await;
+}
+
+async fn maintain_idle_pool_entry(candidate: IdleKeepaliveCandidate) {
+    let Ok(mut websocket) = candidate.entry.ws.try_lock() else {
+        return;
+    };
+    let still_pooled = WS_POOL
+        .lock()
+        .unwrap()
+        .get(&candidate.owner)
+        .is_some_and(|entry| Arc::ptr_eq(entry, &candidate.entry));
+    if !still_pooled
+        || !super::continuation::continuation_origin_matches(
+            &candidate.owner,
+            candidate.entry.socket_id,
+        )
+    {
+        return;
+    }
+
+    match validate_pooled_websocket(&mut websocket, POOL_IDLE_KEEPALIVE_TIMEOUT_MS).await {
+        Ok(()) => {
+            candidate
+                .entry
+                .last_keepalive_at_ms
+                .store(candidate.checked_at_ms, Ordering::Relaxed);
+        }
+        Err(failure) => {
+            drop(websocket);
+            let removed = {
+                let mut guard = WS_POOL.lock().unwrap();
+                if guard
+                    .get(&candidate.owner)
+                    .is_some_and(|entry| Arc::ptr_eq(entry, &candidate.entry))
+                {
+                    guard.remove(&candidate.owner);
+                    true
+                } else {
+                    false
+                }
+            };
+            if removed {
+                create_logger("codex").warn(
+                    "pooled_websocket_keepalive_failed",
+                    Some(serde_json::Map::from_iter([
+                        ("reasonKind".to_string(), serde_json::json!(failure.kind())),
+                        ("idleMs".to_string(), serde_json::json!(candidate.idle_ms)),
+                    ])),
+                );
+            }
+        }
+    }
 }
 
 struct WebSocketConnectGate {
@@ -955,41 +1083,78 @@ pub(super) async fn codex_websocket_request(
     ))
 }
 
+#[derive(Debug)]
+enum PooledValidationFailure {
+    Send(String),
+    PeerClosed,
+    PongTimeout,
+    Transport(String),
+    Protocol(&'static str),
+}
+
+impl PooledValidationFailure {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Send(_) => "send_failed",
+            Self::PeerClosed => "peer_closed",
+            Self::PongTimeout => "pong_timeout",
+            Self::Transport(_) => "transport_error",
+            Self::Protocol(_) => "protocol_error",
+        }
+    }
+}
+
+impl std::fmt::Display for PooledValidationFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Send(detail) => write!(f, "send failed: {detail}"),
+            Self::PeerClosed => f.write_str("connection closed during pooled validation"),
+            Self::PongTimeout => f.write_str("pooled validation Pong timed out"),
+            Self::Transport(detail) => write!(f, "transport error: {detail}"),
+            Self::Protocol(detail) => write!(f, "protocol error: {detail}"),
+        }
+    }
+}
+
 async fn validate_pooled_websocket<S>(
     websocket: &mut WebSocketStream<S>,
     timeout_ms: u64,
-) -> Result<(), String>
+) -> Result<(), PooledValidationFailure>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let nonce = next_monotonic_nonzero(&POOLED_VALIDATION_SEQUENCE, "pooled validation")
         .to_be_bytes()
         .to_vec();
-    websocket
-        .send(Message::Ping(nonce.clone()))
-        .await
-        .map_err(|error| error.to_string())?;
     tokio::time::timeout(Duration::from_millis(timeout_ms), async {
+        websocket
+            .send(Message::Ping(nonce.clone()))
+            .await
+            .map_err(|error| PooledValidationFailure::Send(error.to_string()))?;
         loop {
             match websocket.next().await {
                 Some(Ok(Message::Pong(payload))) if payload == nonce => return Ok(()),
                 Some(Ok(Message::Ping(payload))) => websocket
                     .send(Message::Pong(payload))
                     .await
-                    .map_err(|error| error.to_string())?,
+                    .map_err(|error| PooledValidationFailure::Send(error.to_string()))?,
                 Some(Ok(Message::Pong(_))) => {
-                    return Err("unexpected Pong during pooled validation".to_string());
+                    return Err(PooledValidationFailure::Protocol("unexpected Pong"));
+                }
+                Some(Ok(Message::Close(_))) | None => {
+                    return Err(PooledValidationFailure::PeerClosed);
                 }
                 Some(Ok(_)) => {
-                    return Err("unexpected frame during pooled validation".to_string());
+                    return Err(PooledValidationFailure::Protocol("unexpected frame"));
                 }
-                Some(Err(error)) => return Err(error.to_string()),
-                None => return Err("connection closed during pooled validation".to_string()),
+                Some(Err(error)) => {
+                    return Err(PooledValidationFailure::Transport(error.to_string()));
+                }
             }
         }
     })
     .await
-    .map_err(|_| "validation timeout".to_string())?
+    .map_err(|_| PooledValidationFailure::PongTimeout)?
 }
 
 pub(super) struct ReadyWebSocket {
@@ -1065,10 +1230,10 @@ pub(super) async fn prepare_codex_websocket(
     })
 }
 
-fn pooled_validation_error(detail: String) -> CodexError {
+fn pooled_validation_error(failure: PooledValidationFailure) -> CodexError {
     CodexError {
         status: 0,
-        message: format!("WebSocket pooled connection validation failed: {detail}"),
+        message: format!("WebSocket pooled connection validation failed: {failure}"),
         detail: None,
         retry_after: None,
         origin: CodexErrorOrigin::WebSocketHandshake,
@@ -2676,9 +2841,245 @@ mod tests {
         Arc::new(PoolEntry {
             ws: ws.clone(),
             socket_id: next_monotonic_nonzero(&NEXT_SOCKET_ID, "WebSocket ID"),
-            created_at: now_ms(),
-            last_activity: AtomicU64::new(next_pool_activity()),
+            last_used_at_ms: AtomicU64::new(now_ms()),
+            last_keepalive_at_ms: AtomicU64::new(now_ms()),
+            lru_sequence: AtomicU64::new(next_pool_activity()),
         })
+    }
+
+    async fn pool_entry_with_ping_responder() -> (
+        Arc<PoolEntry>,
+        mpsc::UnboundedReceiver<Vec<u8>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (ping_tx, ping_rx) = mpsc::unbounded_channel();
+        let peer = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut websocket = tokio_tungstenite::accept_async(socket).await.unwrap();
+            while let Some(message) = websocket.next().await {
+                match message {
+                    Ok(Message::Ping(payload)) => {
+                        ping_tx.send(payload.clone()).unwrap();
+                        if websocket.send(Message::Pong(payload)).await.is_err() {
+                            return;
+                        }
+                    }
+                    Ok(Message::Close(_)) | Err(_) => return,
+                    Ok(_) => {}
+                }
+            }
+        });
+        let stream = connect_with_timeout(
+            &test_websocket_client(),
+            &WebSocketProxyConfig::direct(),
+            &format!("ws://{addr}/"),
+            &HeaderMap::new(),
+            1_000,
+        )
+        .await
+        .unwrap();
+        (Arc::new(PoolEntry::new(stream)), ping_rx, peer)
+    }
+
+    fn publish_test_continuation(
+        owner: &ConversationIdentity,
+        entry: &Arc<PoolEntry>,
+    ) -> super::super::translate::request::ResponsesRequest {
+        let request = continuation_request();
+        let reservation = super::super::continuation::continuation_candidate_for_owner(
+            Some(owner),
+            &request,
+            true,
+        );
+        super::super::continuation::record_continuation_for_owner(
+            &reservation,
+            &request,
+            Some("resp_idle"),
+            Some(entry.socket_id),
+            &[],
+        );
+        pool_insert(owner.clone(), entry.clone());
+        request
+    }
+
+    #[tokio::test]
+    async fn idle_maintenance_keeps_exact_origin_alive_for_three_minutes() {
+        let _registry_guard =
+            super::super::continuation::lock_continuation_registry_for_async_tests().await;
+        let _pool_test_guard = lock_codex_websocket_pool_for_tests().await;
+        clear_codex_websocket_pool_for_tests();
+        let owner = main_owner("idle-maintenance-session");
+        super::super::continuation::clear_continuation_for_owner(Some(&owner));
+        let (entry, mut pings, peer) = pool_entry_with_ping_responder().await;
+        let request = publish_test_continuation(&owner, &entry);
+        let base = now_ms();
+        entry.last_used_at_ms.store(base, Ordering::Relaxed);
+        entry.last_keepalive_at_ms.store(base, Ordering::Relaxed);
+        let lru_sequence = entry.lru_sequence.load(Ordering::Relaxed);
+        let interval_ms =
+            u64::try_from(POOL_IDLE_KEEPALIVE_INTERVAL.as_millis()).unwrap_or(u64::MAX);
+        let mut nonces = std::collections::HashSet::new();
+
+        for step in 1..=6 {
+            maintain_idle_pool_once_at(base + step * interval_ms).await;
+            let nonce = tokio::time::timeout(Duration::from_secs(1), pings.recv())
+                .await
+                .expect("idle keepalive Ping timed out")
+                .expect("idle keepalive peer stopped");
+            assert_eq!(nonce.len(), std::mem::size_of::<u64>());
+            assert!(nonces.insert(nonce));
+        }
+
+        assert_eq!(pooled_socket_id_for_tests(&owner), Some(entry.socket_id));
+        assert_eq!(entry.last_used_at_ms.load(Ordering::Relaxed), base);
+        assert_eq!(entry.lru_sequence.load(Ordering::Relaxed), lru_sequence);
+        assert_eq!(
+            entry.last_keepalive_at_ms.load(Ordering::Relaxed),
+            base + 6 * interval_ms
+        );
+        let next = super::super::continuation::continuation_candidate_for_owner(
+            Some(&owner),
+            &request,
+            true,
+        );
+        assert_eq!(next.origin_socket_id(), Some(entry.socket_id));
+        assert!(
+            next.candidate()
+                .input_delta
+                .as_ref()
+                .is_some_and(Vec::is_empty)
+        );
+        let ready = prepare_codex_websocket(
+            &test_websocket_client(),
+            &WebSocketProxyConfig::direct(),
+            "ws://127.0.0.1:9/responses",
+            &HeaderMap::new(),
+            None,
+            Some(&next),
+            1_000,
+            1_000,
+        )
+        .await
+        .unwrap();
+        assert!(ready.used_pooled);
+        assert!(Arc::ptr_eq(&ready.entry, &entry));
+        drop(ready);
+
+        super::super::continuation::abort_continuation_for_owner(&next);
+        clear_codex_websocket_pool_for_tests();
+        peer.abort();
+    }
+
+    #[tokio::test]
+    async fn idle_maintenance_skips_busy_socket_without_refreshing_timestamps() {
+        let _registry_guard =
+            super::super::continuation::lock_continuation_registry_for_async_tests().await;
+        let _pool_test_guard = lock_codex_websocket_pool_for_tests().await;
+        clear_codex_websocket_pool_for_tests();
+        let owner = main_owner("busy-maintenance-session");
+        super::super::continuation::clear_continuation_for_owner(Some(&owner));
+        let (entry, mut pings, peer) = pool_entry_with_ping_responder().await;
+        let _request = publish_test_continuation(&owner, &entry);
+        let base = now_ms();
+        let interval_ms =
+            u64::try_from(POOL_IDLE_KEEPALIVE_INTERVAL.as_millis()).unwrap_or(u64::MAX);
+        entry.last_used_at_ms.store(base, Ordering::Relaxed);
+        entry.last_keepalive_at_ms.store(base, Ordering::Relaxed);
+        let websocket_guard = entry.ws.lock().await;
+
+        maintain_idle_pool_once_at(base + interval_ms).await;
+
+        assert!(pings.try_recv().is_err());
+        assert_eq!(entry.last_keepalive_at_ms.load(Ordering::Relaxed), base);
+        assert_eq!(pooled_socket_id_for_tests(&owner), Some(entry.socket_id));
+        drop(websocket_guard);
+        super::super::continuation::clear_continuation_for_owner(Some(&owner));
+        clear_codex_websocket_pool_for_tests();
+        peer.abort();
+    }
+
+    #[tokio::test]
+    async fn idle_maintenance_removes_dead_exact_entry_without_clearing_state() {
+        let _registry_guard =
+            super::super::continuation::lock_continuation_registry_for_async_tests().await;
+        let _pool_test_guard = lock_codex_websocket_pool_for_tests().await;
+        clear_codex_websocket_pool_for_tests();
+        let owner = main_owner("dead-maintenance-session");
+        super::super::continuation::clear_continuation_for_owner(Some(&owner));
+        let (entry, _pings, peer) = pool_entry_with_ping_responder().await;
+        let _request = publish_test_continuation(&owner, &entry);
+        peer.abort();
+        let _ = peer.await;
+        let base = now_ms();
+        let interval_ms =
+            u64::try_from(POOL_IDLE_KEEPALIVE_INTERVAL.as_millis()).unwrap_or(u64::MAX);
+        entry.last_used_at_ms.store(base, Ordering::Relaxed);
+        entry.last_keepalive_at_ms.store(base, Ordering::Relaxed);
+
+        maintain_idle_pool_once_at(base + interval_ms).await;
+
+        assert!(pooled_socket_id_for_tests(&owner).is_none());
+        assert!(super::super::continuation::has_continuation_for_owner_for_tests(&owner));
+        super::super::continuation::clear_continuation_for_owner(Some(&owner));
+        clear_codex_websocket_pool_for_tests();
+    }
+
+    #[tokio::test]
+    async fn idle_maintenance_stops_at_pool_ttl_without_sending_ping() {
+        let _registry_guard =
+            super::super::continuation::lock_continuation_registry_for_async_tests().await;
+        let _pool_test_guard = lock_codex_websocket_pool_for_tests().await;
+        clear_codex_websocket_pool_for_tests();
+        let owner = main_owner("expired-maintenance-session");
+        super::super::continuation::clear_continuation_for_owner(Some(&owner));
+        let (entry, mut pings, peer) = pool_entry_with_ping_responder().await;
+        let _request = publish_test_continuation(&owner, &entry);
+        let base = now_ms();
+        entry.last_used_at_ms.store(base, Ordering::Relaxed);
+        entry.last_keepalive_at_ms.store(base, Ordering::Relaxed);
+
+        maintain_idle_pool_once_at(base + POOL_IDLE_TTL_MS + 1).await;
+
+        assert!(pings.try_recv().is_err());
+        assert!(pooled_socket_id_for_tests(&owner).is_none());
+        assert!(super::super::continuation::has_continuation_for_owner_for_tests(&owner));
+        super::super::continuation::clear_continuation_for_owner(Some(&owner));
+        clear_codex_websocket_pool_for_tests();
+        peer.abort();
+    }
+
+    #[tokio::test]
+    async fn idle_ttl_uses_last_successful_pool_return() {
+        let _pool_test_guard = lock_codex_websocket_pool_for_tests().await;
+        clear_codex_websocket_pool_for_tests();
+        let now = now_ms();
+        let active_owner = main_owner("recently-active");
+        let expired_owner = main_owner("actually-idle");
+        let active = Arc::new(PoolEntry::new(raw_test_stream(None).await));
+        let expired = Arc::new(PoolEntry::new(raw_test_stream(None).await));
+        active.last_used_at_ms.store(now, Ordering::Relaxed);
+        expired.last_used_at_ms.store(
+            now.saturating_sub(POOL_IDLE_TTL_MS.saturating_add(1)),
+            Ordering::Relaxed,
+        );
+        {
+            let mut guard = WS_POOL.lock().unwrap();
+            guard.insert(active_owner.clone(), active.clone());
+            guard.insert(expired_owner.clone(), expired);
+        }
+
+        assert!(pool_insert_if_vacant_or_same(
+            main_owner("cleanup-trigger"),
+            Arc::new(PoolEntry::new(raw_test_stream(None).await)),
+        ));
+
+        let guard = WS_POOL.lock().unwrap();
+        assert!(Arc::ptr_eq(guard.get(&active_owner).unwrap(), &active));
+        assert!(!guard.contains_key(&expired_owner));
+        drop(guard);
+        clear_codex_websocket_pool_for_tests();
     }
 
     #[tokio::test]
@@ -3407,10 +3808,57 @@ mod tests {
         let error = validate_pooled_websocket(&mut websocket, 100)
             .await
             .unwrap_err();
-        assert_eq!(error, "unexpected Pong during pooled validation");
+        assert!(matches!(
+            error,
+            PooledValidationFailure::Protocol("unexpected Pong")
+        ));
 
         release_peer_tx.send(()).unwrap();
         peer.await.unwrap();
+    }
+
+    #[test]
+    fn pooled_validation_failure_kinds_are_stable_and_safe() {
+        for (failure, expected) in [
+            (
+                PooledValidationFailure::Send("private".to_string()),
+                "send_failed",
+            ),
+            (PooledValidationFailure::PeerClosed, "peer_closed"),
+            (PooledValidationFailure::PongTimeout, "pong_timeout"),
+            (
+                PooledValidationFailure::Transport("private".to_string()),
+                "transport_error",
+            ),
+            (
+                PooledValidationFailure::Protocol("unexpected frame"),
+                "protocol_error",
+            ),
+        ] {
+            assert_eq!(failure.kind(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn pooled_validation_timeout_covers_ping_send_and_pong_wait() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut websocket = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let message = websocket.next().await;
+            assert!(matches!(message, Some(Ok(Message::Ping(_)))));
+            futures_util::future::pending::<()>().await;
+        });
+        let (mut websocket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/"))
+            .await
+            .unwrap();
+
+        let failure = validate_pooled_websocket(&mut websocket, 20)
+            .await
+            .unwrap_err();
+        assert!(matches!(failure, PooledValidationFailure::PongTimeout));
+        peer.abort();
     }
 
     #[tokio::test]
