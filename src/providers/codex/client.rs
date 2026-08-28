@@ -544,6 +544,20 @@ fn websocket_continuation_retry_telemetry(
     }
 }
 
+fn websocket_connection_lifetime_retry_telemetry(
+    configured_transport: crate::config::CodexTransport,
+) -> super::LiveRetryTelemetry {
+    super::LiveRetryTelemetry {
+        route: super::LiveRecoveryRoute {
+            configured_transport,
+            actual_transport: super::websocket::CodexLiveTransport::WebSocket,
+        },
+        attempt_scope: "websocket_connection_lifetime",
+        max_attempts: 2,
+        timeout_retries_used: None,
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct ProxyEnvironment {
     http_proxy: Option<String>,
@@ -1736,6 +1750,7 @@ impl CodexHttpClient {
         let mut active_continuation = continuation.cloned();
         let mut auth_refresh_attempted = false;
         let mut transport_failures = 0u32;
+        let mut connection_lifetime_retry_available = true;
         loop {
             let result = match transport {
                 CodexTransport::Http => {
@@ -1919,6 +1934,21 @@ impl CodexHttpClient {
             }
 
             match result {
+                Err(err)
+                    if connection_lifetime_retry_available
+                        && super::websocket::is_connection_lifetime_error(&err) =>
+                {
+                    super::log_live_transport_retry(
+                        ctx,
+                        &err,
+                        websocket_connection_lifetime_retry_telemetry(transport),
+                        1,
+                        0,
+                    );
+                    connection_lifetime_retry_available = false;
+                    active_continuation = full_context_continuation(active_continuation.as_ref());
+                    continue;
+                }
                 Ok(response) if response.status == 401 => {
                     let detail = String::from_utf8_lossy(&response.body).to_string();
                     return Err(CodexError {
@@ -2150,6 +2180,7 @@ impl CodexHttpClient {
             .as_ref()
             .and_then(|reservation| reservation.candidate().previous_response_id.as_deref())
             .is_some();
+        let mut connection_lifetime_retry_available = true;
         let mut forwarded_any = false;
 
         'attempt: loop {
@@ -2224,6 +2255,23 @@ impl CodexHttpClient {
                         if continuation_retry_available {
                             socket_id_publisher.mark_full_context_retry();
                         }
+                        continuation = full_context_continuation(continuation.as_ref());
+                        continuation_retry_available = false;
+                        continue 'attempt;
+                    }
+                    Err(err)
+                        if connection_lifetime_retry_available
+                            && super::websocket::is_connection_lifetime_error(&err) =>
+                    {
+                        super::log_live_transport_retry(
+                            &ctx,
+                            &err,
+                            websocket_connection_lifetime_retry_telemetry(configured_transport),
+                            1,
+                            0,
+                        );
+                        socket_id_publisher.mark_full_context_retry();
+                        connection_lifetime_retry_available = false;
                         continuation = full_context_continuation(continuation.as_ref());
                         continuation_retry_available = false;
                         continue 'attempt;
@@ -2341,6 +2389,25 @@ impl CodexHttpClient {
                     if continuation_retry_available {
                         socket_id_publisher.mark_full_context_retry();
                     }
+                    continuation = full_context_continuation(continuation.as_ref());
+                    continuation_retry_available = false;
+                    continue 'attempt;
+                }
+
+                if let Err(err) = &item
+                    && connection_lifetime_retry_available
+                    && super::websocket::is_connection_lifetime_error(err)
+                    && !forwarded_any
+                {
+                    super::log_live_transport_retry(
+                        &ctx,
+                        err,
+                        websocket_connection_lifetime_retry_telemetry(configured_transport),
+                        1,
+                        0,
+                    );
+                    socket_id_publisher.mark_full_context_retry();
+                    connection_lifetime_retry_available = false;
                     continuation = full_context_continuation(continuation.as_ref());
                     continuation_retry_available = false;
                     continue 'attempt;
@@ -3166,6 +3233,7 @@ pub(super) fn is_continuation_retry_error(err: &CodexError) -> bool {
         err.detail.as_deref(),
         Some("previous_response_not_found")
             | Some(super::websocket::WEBSOCKET_CONTINUATION_SOCKET_MISSING_DETAIL)
+            | Some(super::websocket::WEBSOCKET_CONNECTION_LIFETIME_DETAIL)
             | Some(super::websocket::WEBSOCKET_RESPONSE_START_TIMEOUT_DETAIL)
             | Some(super::websocket::WEBSOCKET_MISSING_TERMINAL_DETAIL)
             | Some(super::websocket::WEBSOCKET_KEEPALIVE_FAILURE_DETAIL)
@@ -3392,6 +3460,25 @@ mod tests {
                             "code": "previous_response_not_found",
                             "message": "Previous response not found"
                         }
+                    }
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+    }
+
+    async fn send_websocket_connection_lifetime_error(
+        websocket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    ) {
+        websocket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::json!({
+                    "type": "error",
+                    "status": 400,
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": "Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue."
                     }
                 })
                 .to_string(),
@@ -4170,6 +4257,218 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn buffered_connection_lifetime_error_retries_once_with_full_context() {
+        let _registry_guard =
+            super::super::continuation::lock_continuation_registry_for_async_tests().await;
+        let _pool_guard = super::super::websocket::lock_codex_websocket_pool_for_tests().await;
+        let owner = ConversationIdentity::Main("buffered-lifetime-recovery-session".to_string());
+        super::super::continuation::clear_continuation_for_owner(Some(&owner));
+        super::super::websocket::invalidate_codex_websocket_pool_owner(&owner);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (request_tx, mut request_rx) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            let (origin_socket, _) = listener.accept().await.unwrap();
+            let mut origin_websocket = tokio_tungstenite::accept_async(origin_socket)
+                .await
+                .unwrap();
+            request_tx
+                .send(next_websocket_json(&mut origin_websocket).await)
+                .unwrap();
+            send_completed_websocket_response(&mut origin_websocket, "resp_lifetime_origin").await;
+            request_tx
+                .send(next_websocket_json(&mut origin_websocket).await)
+                .unwrap();
+            send_websocket_connection_lifetime_error(&mut origin_websocket).await;
+
+            let (retry_socket, _) = listener.accept().await.unwrap();
+            let mut retry_websocket = tokio_tungstenite::accept_async(retry_socket).await.unwrap();
+            request_tx
+                .send(next_websocket_json(&mut retry_websocket).await)
+                .unwrap();
+            send_completed_websocket_response(&mut retry_websocket, "resp_lifetime_retry").await;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(1_200), listener.accept())
+                    .await
+                    .is_err(),
+                "connection-lifetime recovery must not open a third socket"
+            );
+        });
+
+        let client = authenticated_http_test_client(format!("http://{addr}/responses"));
+        let context = http_test_context();
+        let first_request = buffered_request_with_texts(&["one"]);
+        let first_candidate = super::super::continuation::continuation_candidate_for_owner(
+            Some(&owner),
+            &first_request,
+            true,
+        );
+        let first_response = client
+            .post_codex_with_transport(
+                &first_request,
+                &context,
+                Some(&first_candidate),
+                crate::config::CodexTransport::WebSocket,
+            )
+            .await
+            .unwrap();
+        let first_socket_id = first_response.socket_id.unwrap();
+        super::super::update_continuation_from_upstream(
+            None,
+            &first_candidate,
+            None,
+            &first_request,
+            &first_response.body,
+            first_response.socket_id,
+            false,
+        );
+
+        let second_request = buffered_request_with_texts(&["one", "two"]);
+        let second_candidate = super::super::continuation::continuation_candidate_for_owner(
+            Some(&owner),
+            &second_request,
+            true,
+        );
+        assert_eq!(second_candidate.origin_socket_id(), Some(first_socket_id));
+        let second_response = client
+            .post_codex_with_transport(
+                &second_request,
+                &context,
+                Some(&second_candidate),
+                crate::config::CodexTransport::WebSocket,
+            )
+            .await
+            .unwrap();
+        assert_ne!(second_response.socket_id, Some(first_socket_id));
+
+        let first_payload = request_rx.recv().await.unwrap();
+        let continued_payload = request_rx.recv().await.unwrap();
+        let retry_payload = request_rx.recv().await.unwrap();
+        assert!(first_payload.get("previous_response_id").is_none());
+        assert_eq!(first_payload["input"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            continued_payload["previous_response_id"],
+            "resp_lifetime_origin"
+        );
+        assert_eq!(continued_payload["input"].as_array().unwrap().len(), 1);
+        assert!(retry_payload.get("previous_response_id").is_none());
+        assert_eq!(retry_payload["input"].as_array().unwrap().len(), 2);
+        assert!(request_rx.try_recv().is_err());
+        server.await.unwrap();
+
+        super::super::websocket::invalidate_codex_websocket_pool_owner(&owner);
+        super::super::continuation::abort_continuation_for_owner(&second_candidate);
+    }
+
+    #[tokio::test]
+    async fn buffered_connection_lifetime_error_stops_after_one_new_socket() {
+        let _pool_guard = super::super::websocket::lock_codex_websocket_pool_for_tests().await;
+        super::super::websocket::clear_codex_websocket_pool_for_tests();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (request_tx, mut request_rx) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut websocket = tokio_tungstenite::accept_async(socket).await.unwrap();
+                request_tx
+                    .send(next_websocket_json(&mut websocket).await)
+                    .unwrap();
+                send_websocket_connection_lifetime_error(&mut websocket).await;
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(1_200), listener.accept())
+                    .await
+                    .is_err(),
+                "buffered repeated connection-lifetime failure must not open a third socket"
+            );
+        });
+
+        let client = authenticated_http_test_client(format!("http://{addr}/responses"));
+        let request = buffered_request_with_texts(&["one", "two"]);
+        let error = match client
+            .post_codex_with_transport(
+                &request,
+                &http_test_context(),
+                None,
+                crate::config::CodexTransport::WebSocket,
+            )
+            .await
+        {
+            Ok(_) => panic!("repeated connection-lifetime failure must be returned"),
+            Err(error) => error,
+        };
+        assert_eq!(error.status, 400);
+        assert_eq!(
+            error.detail.as_deref(),
+            Some(super::super::websocket::WEBSOCKET_CONNECTION_LIFETIME_DETAIL)
+        );
+
+        let first_payload = request_rx.recv().await.unwrap();
+        let retry_payload = request_rx.recv().await.unwrap();
+        for payload in [first_payload, retry_payload] {
+            assert!(payload.get("previous_response_id").is_none());
+            assert_eq!(payload["input"].as_array().unwrap().len(), 2);
+        }
+        assert!(request_rx.try_recv().is_err());
+        server.await.unwrap();
+        super::super::websocket::clear_codex_websocket_pool_for_tests();
+    }
+
+    #[tokio::test]
+    async fn buffered_connection_lifetime_error_after_semantic_output_is_not_replayed() {
+        let _pool_guard = super::super::websocket::lock_codex_websocket_pool_for_tests().await;
+        super::super::websocket::clear_codex_websocket_pool_for_tests();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut websocket = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let _ = next_websocket_json(&mut websocket).await;
+            websocket
+                .send(tokio_tungstenite::tungstenite::Message::Text(
+                    serde_json::json!({
+                        "type": "response.output_text.delta",
+                        "output_index": 0,
+                        "delta": "already generated"
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+            send_websocket_connection_lifetime_error(&mut websocket).await;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(1_200), listener.accept())
+                    .await
+                    .is_err(),
+                "semantic output must close the connection-lifetime retry window"
+            );
+        });
+
+        let client = authenticated_http_test_client(format!("http://{addr}/responses"));
+        let error = match client
+            .post_codex_with_transport(
+                &buffered_request_with_texts(&["one"]),
+                &http_test_context(),
+                None,
+                crate::config::CodexTransport::WebSocket,
+            )
+            .await
+        {
+            Ok(_) => panic!("terminal error after semantic output must be returned"),
+            Err(error) => error,
+        };
+        assert_eq!(error.status, 400);
+        assert_eq!(error.origin, CodexErrorOrigin::BufferedWebSocket);
+        assert!(error.detail.as_deref().is_some_and(|message| {
+            super::super::events::is_websocket_connection_lifetime_message(message)
+        }));
+        server.await.unwrap();
+        super::super::websocket::clear_codex_websocket_pool_for_tests();
+    }
+
+    #[tokio::test]
     async fn buffered_nested_missing_response_retries_once_without_stale_previous_id() {
         let _registry_guard =
             super::super::continuation::lock_continuation_registry_for_async_tests().await;
@@ -4389,6 +4688,177 @@ mod tests {
 
         super::super::websocket::invalidate_codex_websocket_pool_owner(&owner);
         super::super::continuation::abort_continuation_for_owner(&second_candidate);
+    }
+
+    #[tokio::test]
+    async fn live_connection_lifetime_error_retries_on_new_socket_with_full_context() {
+        let _registry_guard =
+            super::super::continuation::lock_continuation_registry_for_async_tests().await;
+        let _pool_guard = super::super::websocket::lock_codex_websocket_pool_for_tests().await;
+        let owner = ConversationIdentity::Agent(
+            "live-lifetime-recovery-session".to_string(),
+            "live-lifetime-recovery-agent".to_string(),
+        );
+        super::super::continuation::clear_continuation_for_owner(Some(&owner));
+        super::super::websocket::invalidate_codex_websocket_pool_owner(&owner);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (request_tx, mut request_rx) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            let (origin_socket, _) = listener.accept().await.unwrap();
+            let mut origin_websocket = tokio_tungstenite::accept_async(origin_socket)
+                .await
+                .unwrap();
+            request_tx
+                .send(next_websocket_json(&mut origin_websocket).await)
+                .unwrap();
+            send_completed_websocket_response(&mut origin_websocket, "resp_live_lifetime_origin")
+                .await;
+            request_tx
+                .send(next_websocket_json(&mut origin_websocket).await)
+                .unwrap();
+            send_websocket_connection_lifetime_error(&mut origin_websocket).await;
+
+            let (retry_socket, _) = listener.accept().await.unwrap();
+            let mut retry_websocket = tokio_tungstenite::accept_async(retry_socket).await.unwrap();
+            request_tx
+                .send(next_websocket_json(&mut retry_websocket).await)
+                .unwrap();
+            send_completed_websocket_response(&mut retry_websocket, "resp_live_lifetime_retry")
+                .await;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(1_200), listener.accept())
+                    .await
+                    .is_err(),
+                "live connection-lifetime recovery must not open a third socket"
+            );
+        });
+
+        let client = Arc::new(authenticated_http_test_client(format!(
+            "http://{addr}/responses"
+        )));
+        let context = http_test_context();
+        let first_request = buffered_request_with_texts(&["one"]);
+        let first_candidate = super::super::continuation::continuation_candidate_for_owner(
+            Some(&owner),
+            &first_request,
+            true,
+        );
+        let first_response = client
+            .post_codex_with_transport(
+                &first_request,
+                &context,
+                Some(&first_candidate),
+                crate::config::CodexTransport::WebSocket,
+            )
+            .await
+            .unwrap();
+        let first_socket_id = first_response.socket_id.unwrap();
+        super::super::update_continuation_from_upstream(
+            None,
+            &first_candidate,
+            None,
+            &first_request,
+            &first_response.body,
+            first_response.socket_id,
+            false,
+        );
+
+        let second_request = buffered_request_with_texts(&["one", "two"]);
+        let second_candidate = super::super::continuation::continuation_candidate_for_owner(
+            Some(&owner),
+            &second_request,
+            true,
+        );
+        let mut events = client
+            .stream_codex_websocket_events_for_owner(
+                &second_request,
+                &context,
+                Some(&second_candidate),
+                crate::config::CodexTransport::WebSocket,
+            )
+            .await
+            .unwrap();
+        let terminal = events.recv().await.unwrap().unwrap();
+        assert_eq!(terminal["type"], "response.completed");
+        assert!(events.used_full_context_retry());
+        assert_ne!(events.socket_id(), Some(first_socket_id));
+
+        let first_payload = request_rx.recv().await.unwrap();
+        let continued_payload = request_rx.recv().await.unwrap();
+        let retry_payload = request_rx.recv().await.unwrap();
+        assert!(first_payload.get("previous_response_id").is_none());
+        assert_eq!(first_payload["input"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            continued_payload["previous_response_id"],
+            "resp_live_lifetime_origin"
+        );
+        assert_eq!(continued_payload["input"].as_array().unwrap().len(), 1);
+        assert!(retry_payload.get("previous_response_id").is_none());
+        assert_eq!(retry_payload["input"].as_array().unwrap().len(), 2);
+        assert!(request_rx.try_recv().is_err());
+        server.await.unwrap();
+
+        super::super::websocket::invalidate_codex_websocket_pool_owner(&owner);
+        super::super::continuation::abort_continuation_for_owner(&second_candidate);
+    }
+
+    #[tokio::test]
+    async fn live_connection_lifetime_error_stops_after_one_new_socket() {
+        let _pool_guard = super::super::websocket::lock_codex_websocket_pool_for_tests().await;
+        super::super::websocket::clear_codex_websocket_pool_for_tests();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (request_tx, mut request_rx) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut websocket = tokio_tungstenite::accept_async(socket).await.unwrap();
+                request_tx
+                    .send(next_websocket_json(&mut websocket).await)
+                    .unwrap();
+                send_websocket_connection_lifetime_error(&mut websocket).await;
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(1_200), listener.accept())
+                    .await
+                    .is_err(),
+                "repeated connection-lifetime failure must not open a third socket"
+            );
+        });
+
+        let client = Arc::new(authenticated_http_test_client(format!(
+            "http://{addr}/responses"
+        )));
+        let request = buffered_request_with_texts(&["one", "two"]);
+        let mut events = client
+            .stream_codex_websocket_events_for_owner(
+                &request,
+                &http_test_context(),
+                None,
+                crate::config::CodexTransport::WebSocket,
+            )
+            .await
+            .unwrap();
+        let error = events.recv().await.unwrap().unwrap_err();
+        assert_eq!(error.status, 400);
+        assert_eq!(
+            error.detail.as_deref(),
+            Some(super::super::websocket::WEBSOCKET_CONNECTION_LIFETIME_DETAIL)
+        );
+        assert!(events.used_full_context_retry());
+        assert_eq!(events.socket_id(), None);
+
+        let first_payload = request_rx.recv().await.unwrap();
+        let retry_payload = request_rx.recv().await.unwrap();
+        for payload in [first_payload, retry_payload] {
+            assert!(payload.get("previous_response_id").is_none());
+            assert_eq!(payload["input"].as_array().unwrap().len(), 2);
+        }
+        assert!(request_rx.try_recv().is_err());
+        server.await.unwrap();
+        super::super::websocket::clear_codex_websocket_pool_for_tests();
     }
 
     #[tokio::test]

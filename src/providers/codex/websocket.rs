@@ -46,10 +46,12 @@ pub const WEBSOCKET_MISSING_TERMINAL_DETAIL: &str = "websocket_missing_terminal"
 pub const WEBSOCKET_KEEPALIVE_FAILURE_DETAIL: &str = "websocket_keepalive_failure";
 pub const WEBSOCKET_CONTINUATION_SOCKET_MISSING_DETAIL: &str =
     "websocket_continuation_socket_missing";
+pub const WEBSOCKET_CONNECTION_LIFETIME_DETAIL: &str = "websocket_connection_lifetime";
 pub(super) const WEBSOCKET_STREAM_TRANSPORT_ERROR_DETAIL: &str = "websocket_stream_transport_error";
 pub(super) const WEBSOCKET_PROXY_TUNNEL_REJECTED_DETAIL: &str = "websocket_proxy_tunnel_rejected";
 
 const POOL_IDLE_TTL_MS: u64 = 30 * 60 * 1000;
+const POOL_MAX_REUSE_AGE: Duration = Duration::from_secs(55 * 60);
 const POOL_IDLE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const POOL_IDLE_KEEPALIVE_TIMEOUT_MS: u64 = 3_000;
 const MAX_IDLE_KEEPALIVES_PER_TICK: usize = 64;
@@ -356,6 +358,7 @@ impl std::fmt::Display for CodexWebSocketError {
 struct PoolEntry {
     ws: Arc<AsyncMutex<CodexWebSocketStream>>,
     socket_id: u64,
+    created_at: Instant,
     last_used_at_ms: AtomicU64,
     last_keepalive_at_ms: AtomicU64,
     lru_sequence: AtomicU64,
@@ -367,10 +370,15 @@ impl PoolEntry {
         Self {
             ws: Arc::new(AsyncMutex::new(ws)),
             socket_id: next_monotonic_nonzero(&NEXT_SOCKET_ID, "WebSocket ID"),
+            created_at: Instant::now(),
             last_used_at_ms: AtomicU64::new(now),
             last_keepalive_at_ms: AtomicU64::new(now),
             lru_sequence: AtomicU64::new(next_pool_activity()),
         }
+    }
+
+    fn exceeded_max_reuse_age(&self) -> bool {
+        self.created_at.elapsed() >= POOL_MAX_REUSE_AGE
     }
 
     fn touch(&self) {
@@ -511,6 +519,18 @@ fn take_pool_entry_for_request(
     let pooled = reservation
         .filter(|_| pool_owner.is_some())
         .and_then(pool_take_for_turn);
+    let expired_origin = pooled.as_ref().is_some_and(|entry| {
+        Some(entry.socket_id) == expected_socket_id && entry.exceeded_max_reuse_age()
+    });
+    let pooled = pooled.filter(|entry| !entry.exceeded_max_reuse_age());
+
+    if requires_origin && expired_origin {
+        return Err(connection_lifetime_error(
+            0,
+            "WebSocket connection reached its maximum safe reuse age",
+            CodexErrorOrigin::WebSocketHandshake,
+        ));
+    }
 
     if requires_origin
         && (pool_owner.is_none()
@@ -563,6 +583,9 @@ pub(super) fn invalidate_codex_websocket_pool_socket(
 }
 
 fn pool_insert_if_vacant_or_same(owner: ConversationIdentity, entry: Arc<PoolEntry>) -> bool {
+    if entry.exceeded_max_reuse_age() {
+        return false;
+    }
     entry.touch();
     let mut guard = WS_POOL.lock().unwrap();
     if let Some(existing) = guard.get(&owner) {
@@ -575,7 +598,8 @@ fn pool_insert_if_vacant_or_same(owner: ConversationIdentity, entry: Arc<PoolEnt
     }
     let now = now_ms();
     guard.retain(|_, pooled| {
-        now.saturating_sub(pooled.last_used_at_ms.load(Ordering::Relaxed)) < POOL_IDLE_TTL_MS
+        !pooled.exceeded_max_reuse_age()
+            && now.saturating_sub(pooled.last_used_at_ms.load(Ordering::Relaxed)) < POOL_IDLE_TTL_MS
     });
     guard.insert(owner, entry);
     true
@@ -583,6 +607,9 @@ fn pool_insert_if_vacant_or_same(owner: ConversationIdentity, entry: Arc<PoolEnt
 
 #[cfg(test)]
 fn pool_insert(owner: ConversationIdentity, entry: Arc<PoolEntry>) {
+    if entry.exceeded_max_reuse_age() {
+        return;
+    }
     entry.touch();
     let mut guard = WS_POOL.lock().unwrap();
     // Evict oldest if at capacity
@@ -594,7 +621,8 @@ fn pool_insert(owner: ConversationIdentity, entry: Arc<PoolEntry>) {
     // Evict expired entries
     let now = now_ms();
     guard.retain(|_, entry| {
-        now.saturating_sub(entry.last_used_at_ms.load(Ordering::Relaxed)) < POOL_IDLE_TTL_MS
+        !entry.exceeded_max_reuse_age()
+            && now.saturating_sub(entry.last_used_at_ms.load(Ordering::Relaxed)) < POOL_IDLE_TTL_MS
     });
     guard.insert(owner, entry);
 }
@@ -649,7 +677,9 @@ async fn maintain_idle_pool_once_at(now: u64) {
     let mut candidates = {
         let mut guard = WS_POOL.lock().unwrap();
         guard.retain(|_, entry| {
-            now.saturating_sub(entry.last_used_at_ms.load(Ordering::Relaxed)) < POOL_IDLE_TTL_MS
+            !entry.exceeded_max_reuse_age()
+                && now.saturating_sub(entry.last_used_at_ms.load(Ordering::Relaxed))
+                    < POOL_IDLE_TTL_MS
         });
         guard
             .iter()
@@ -1023,7 +1053,7 @@ pub(super) async fn codex_websocket_request(
     )
     .await;
     drop(guard);
-    let (sse_body, terminal_event) = match collected {
+    let (sse_body, terminal_event, semantic_output_seen) = match collected {
         Ok(result) => result,
         Err(error) => {
             if let Some(owner) = pool_owner {
@@ -1038,6 +1068,15 @@ pub(super) async fn codex_websocket_request(
         }
         return Err(missing_terminal_error());
     };
+
+    if !semantic_output_seen
+        && let Some(error) = connection_lifetime_event_error(&terminal_event.payload)
+    {
+        if let Some(owner) = pool_owner {
+            pool_remove_entry(owner, &entry);
+        }
+        return Err(error);
+    }
 
     if is_previous_response_missing(&terminal_event.payload) {
         if let Some(owner) = pool_owner {
@@ -1355,6 +1394,34 @@ pub(super) async fn codex_websocket_event_stream(
         headers,
         reservation,
     ))
+}
+
+fn connection_lifetime_error(status: u16, message: &str, origin: CodexErrorOrigin) -> CodexError {
+    CodexError {
+        status,
+        message: message.to_string(),
+        detail: Some(WEBSOCKET_CONNECTION_LIFETIME_DETAIL.to_string()),
+        retry_after: None,
+        origin,
+    }
+}
+
+fn connection_lifetime_event_error(payload: &serde_json::Value) -> Option<CodexError> {
+    if !super::events::is_websocket_connection_lifetime_failure(payload) {
+        return None;
+    }
+    let failure = super::events::classify_event_failure(payload)?;
+    Some(CodexError {
+        status: failure.status,
+        message: failure.message,
+        detail: Some(WEBSOCKET_CONNECTION_LIFETIME_DETAIL.to_string()),
+        retry_after: failure.retry_after,
+        origin: CodexErrorOrigin::WebSocket,
+    })
+}
+
+pub(super) fn is_connection_lifetime_error(error: &CodexError) -> bool {
+    error.detail.as_deref() == Some(WEBSOCKET_CONNECTION_LIFETIME_DETAIL)
 }
 
 fn continuation_socket_missing_error() -> CodexError {
@@ -2271,7 +2338,7 @@ async fn collect_ws_events<S>(
     pool_owner: Option<&ConversationIdentity>,
     pool_entry: Option<&Arc<PoolEntry>>,
     traffic: Option<&TrafficCapture>,
-) -> Result<(Vec<u8>, Option<WsEvent>), CodexError>
+) -> Result<(Vec<u8>, Option<WsEvent>, bool), CodexError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -2293,7 +2360,7 @@ async fn collect_ws_events_with_keepalive_interval<S>(
     pool_entry: Option<&Arc<PoolEntry>>,
     traffic: Option<&TrafficCapture>,
     keepalive_interval: Duration,
-) -> Result<(Vec<u8>, Option<WsEvent>), CodexError>
+) -> Result<(Vec<u8>, Option<WsEvent>, bool), CodexError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -2303,6 +2370,8 @@ where
     let response_wait_started = Instant::now();
     let mut last_response_event_at = response_wait_started;
     let mut response_started = false;
+    let mut semantic_output_seen = false;
+    let mut forwarding_classifier = super::events::CodexStreamForwardingClassifier::default();
     let mut quota_failure_hint = None;
 
     loop {
@@ -2377,6 +2446,11 @@ where
                     response_started = true;
                     last_response_event_at = Instant::now();
                 }
+                if forwarding_classifier.classify(&parsed)
+                    == super::events::CodexStreamEventKind::Semantic
+                {
+                    semantic_output_seen = true;
+                }
 
                 // Check for terminal events
                 if is_terminal_event(&parsed) {
@@ -2443,7 +2517,7 @@ where
             missing_terminal_error(),
         ));
     }
-    Ok((sse_body, terminal_event))
+    Ok((sse_body, terminal_event, semantic_output_seen))
 }
 
 async fn stream_ws_events<S>(
@@ -2548,7 +2622,9 @@ where
                 }
 
                 if is_terminal_event(&parsed) {
-                    if is_previous_response_missing(&parsed) {
+                    if let Some(error) = connection_lifetime_event_error(&parsed) {
+                        terminal_item = Some(Err(error));
+                    } else if is_previous_response_missing(&parsed) {
                         terminal_item = Some(Err(CodexError {
                             status: 0,
                             message: "Previous response not found".to_string(),
@@ -2841,6 +2917,18 @@ mod tests {
         Arc::new(PoolEntry {
             ws: ws.clone(),
             socket_id: next_monotonic_nonzero(&NEXT_SOCKET_ID, "WebSocket ID"),
+            created_at: Instant::now(),
+            last_used_at_ms: AtomicU64::new(now_ms()),
+            last_keepalive_at_ms: AtomicU64::new(now_ms()),
+            lru_sequence: AtomicU64::new(next_pool_activity()),
+        })
+    }
+
+    async fn pool_entry_created_at(created_at: Instant) -> Arc<PoolEntry> {
+        Arc::new(PoolEntry {
+            ws: Arc::new(AsyncMutex::new(raw_test_stream(None).await)),
+            socket_id: next_monotonic_nonzero(&NEXT_SOCKET_ID, "WebSocket ID"),
+            created_at,
             last_used_at_ms: AtomicU64::new(now_ms()),
             last_keepalive_at_ms: AtomicU64::new(now_ms()),
             lru_sequence: AtomicU64::new(next_pool_activity()),
@@ -3048,6 +3136,111 @@ mod tests {
         super::super::continuation::clear_continuation_for_owner(Some(&owner));
         clear_codex_websocket_pool_for_tests();
         peer.abort();
+    }
+
+    #[tokio::test]
+    async fn absolute_reuse_age_removes_recent_origin_without_clearing_continuation() {
+        let _registry_guard =
+            super::super::continuation::lock_continuation_registry_for_async_tests().await;
+        let _pool_test_guard = lock_codex_websocket_pool_for_tests().await;
+        clear_codex_websocket_pool_for_tests();
+        let owner = main_owner("absolute-age-maintenance-session");
+        super::super::continuation::clear_continuation_for_owner(Some(&owner));
+        let created_at = Instant::now()
+            .checked_sub(POOL_MAX_REUSE_AGE + Duration::from_secs(1))
+            .unwrap();
+        let entry = pool_entry_created_at(created_at).await;
+        let request = continuation_request();
+        let reservation = super::super::continuation::continuation_candidate_for_owner(
+            Some(&owner),
+            &request,
+            true,
+        );
+        super::super::continuation::record_continuation_for_owner(
+            &reservation,
+            &request,
+            Some("resp_absolute_age"),
+            Some(entry.socket_id),
+            &[],
+        );
+        let now = now_ms();
+        entry.last_used_at_ms.store(now, Ordering::Relaxed);
+        WS_POOL.lock().unwrap().insert(owner.clone(), entry.clone());
+
+        maintain_idle_pool_once_at(now).await;
+
+        assert!(pooled_socket_id_for_tests(&owner).is_none());
+        assert!(super::super::continuation::has_continuation_for_owner_for_tests(&owner));
+        super::super::continuation::clear_continuation_for_owner(Some(&owner));
+        clear_codex_websocket_pool_for_tests();
+    }
+
+    #[tokio::test]
+    async fn absolute_reuse_age_returns_structured_recovery_before_request_send() {
+        let _registry_guard =
+            super::super::continuation::lock_continuation_registry_for_async_tests().await;
+        let _pool_test_guard = lock_codex_websocket_pool_for_tests().await;
+        clear_codex_websocket_pool_for_tests();
+        let owner = main_owner("absolute-age-checkout-session");
+        super::super::continuation::clear_continuation_for_owner(Some(&owner));
+        let created_at = Instant::now()
+            .checked_sub(POOL_MAX_REUSE_AGE + Duration::from_secs(1))
+            .unwrap();
+        let entry = pool_entry_created_at(created_at).await;
+        let request = continuation_request();
+        let initial = super::super::continuation::continuation_candidate_for_owner(
+            Some(&owner),
+            &request,
+            true,
+        );
+        super::super::continuation::record_continuation_for_owner(
+            &initial,
+            &request,
+            Some("resp_absolute_age"),
+            Some(entry.socket_id),
+            &[],
+        );
+        WS_POOL.lock().unwrap().insert(owner.clone(), entry.clone());
+        let continued = super::super::continuation::continuation_candidate_for_owner(
+            Some(&owner),
+            &request,
+            true,
+        );
+        assert_eq!(continued.origin_socket_id(), Some(entry.socket_id));
+
+        let error = match prepare_codex_websocket(
+            &test_websocket_client(),
+            &WebSocketProxyConfig::direct(),
+            "ws://127.0.0.1:9/responses",
+            &HeaderMap::new(),
+            None,
+            Some(&continued),
+            50,
+            50,
+        )
+        .await
+        {
+            Ok(_) => panic!("expired exact origin must rotate before request send"),
+            Err(error) => error,
+        };
+
+        assert_eq!(error.status, 0);
+        assert_eq!(error.origin, CodexErrorOrigin::WebSocketHandshake);
+        assert_eq!(
+            error.detail.as_deref(),
+            Some(WEBSOCKET_CONNECTION_LIFETIME_DETAIL)
+        );
+        assert!(pooled_socket_id_for_tests(&owner).is_none());
+        assert!(super::super::continuation::is_current_turn_for_owner(
+            &continued
+        ));
+        assert_eq!(
+            continued.candidate().previous_response_id.as_deref(),
+            Some("resp_absolute_age")
+        );
+        super::super::continuation::abort_continuation_for_owner(&continued);
+        super::super::continuation::clear_continuation_for_owner(Some(&owner));
+        clear_codex_websocket_pool_for_tests();
     }
 
     #[tokio::test]

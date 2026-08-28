@@ -256,6 +256,19 @@ pub(crate) fn event_error(payload: &Value) -> Option<&Value> {
         })
 }
 
+pub(crate) fn is_websocket_connection_lifetime_message(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.contains("websocket connection limit reached")
+        && message.contains("create a new websocket connection")
+}
+
+pub(crate) fn is_websocket_connection_lifetime_failure(payload: &Value) -> bool {
+    event_error(payload)
+        .and_then(|error| error.get("message"))
+        .and_then(Value::as_str)
+        .is_some_and(is_websocket_connection_lifetime_message)
+}
+
 /// Extracts an exhausted-quota hint without turning a rate-limit snapshot into
 /// a terminal event. Callers may use the hint only when the stream later ends
 /// without an explicit terminal response event.
@@ -366,6 +379,7 @@ pub(crate) fn classify_event_failure(payload: &Value) -> Option<CodexEventFailur
     let context_window = code == Some("context_length_exceeded")
         || lower.contains("context window")
         || lower.contains("context length exceeded");
+    let websocket_connection_lifetime = is_websocket_connection_lifetime_message(&message);
 
     let kind = if context_window
         || matches!(
@@ -380,6 +394,8 @@ pub(crate) fn classify_event_failure(payload: &Value) -> Option<CodexEventFailur
             )
         ) {
         CodexFailureKind::Permanent
+    } else if websocket_connection_lifetime {
+        CodexFailureKind::Transient
     } else if matches!(code, Some("server_is_overloaded" | "slow_down")) {
         CodexFailureKind::Overloaded
     } else if explicit_status == Some(429) || lower.contains("rate limit") {
@@ -683,6 +699,32 @@ mod tests {
         }))
         .unwrap();
         assert!(!failure.retryable());
+    }
+
+    #[test]
+    fn websocket_connection_lifetime_failure_is_specific_and_retryable() {
+        let payload = serde_json::json!({
+            "type": "error",
+            "status": 400,
+            "error": {
+                "type": "invalid_request_error",
+                "message": "Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue."
+            }
+        });
+        let failure = classify_event_failure(&payload).unwrap();
+
+        assert!(is_websocket_connection_lifetime_failure(&payload));
+        assert!(failure.retryable());
+        assert_eq!(failure.explicit_status, Some(400));
+        assert_eq!(failure.client_status(), 400);
+
+        let unrelated = serde_json::json!({
+            "type": "error",
+            "status": 400,
+            "error": {"message": "WebSocket request was invalid"}
+        });
+        assert!(!is_websocket_connection_lifetime_failure(&unrelated));
+        assert!(!classify_event_failure(&unrelated).unwrap().retryable());
     }
 
     #[test]

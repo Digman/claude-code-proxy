@@ -752,6 +752,9 @@ fn live_recovery_error_kind(error: &client::CodexError) -> &'static str {
             return "continuation_socket_missing";
         }
         Some("previous_response_not_found") => return "previous_response_not_found",
+        Some(websocket::WEBSOCKET_CONNECTION_LIFETIME_DETAIL) => {
+            return "connection_lifetime";
+        }
         Some(websocket::WEBSOCKET_KEEPALIVE_FAILURE_DETAIL) => return "keepalive_failure",
         Some(websocket::WEBSOCKET_RESPONSE_START_TIMEOUT_DETAIL)
         | Some(websocket::WEBSOCKET_RESPONSE_IDLE_TIMEOUT_DETAIL) => return "timeout",
@@ -1952,6 +1955,9 @@ fn retryable_live_start_codex_error(err: &client::CodexError) -> bool {
         }
         return err.status == 0 || matches!(err.status, 429 | 500 | 502 | 503 | 504 | 529);
     }
+    if err.detail.as_deref() == Some(websocket::WEBSOCKET_CONNECTION_LIFETIME_DETAIL) {
+        return true;
+    }
     if err.detail.as_deref() == Some(websocket::WEBSOCKET_KEEPALIVE_FAILURE_DETAIL) {
         return true;
     }
@@ -2158,7 +2164,7 @@ fn is_context_window_overflow(message: &str) -> bool {
 }
 
 fn codex_error_message(err: &client::CodexError) -> &str {
-    if err.status == 0 {
+    if err.status == 0 || websocket::is_connection_lifetime_error(err) {
         err.message.as_str()
     } else {
         err.detail.as_deref().unwrap_or("Upstream error")
@@ -3554,6 +3560,36 @@ mod tests {
 
         error.message = "Codex SSE stream ended with an incomplete frame".to_string();
         assert_eq!(live_recovery_error_kind(&error), "premature_eof");
+    }
+
+    #[test]
+    fn connection_lifetime_recovery_is_retryable_and_uses_safe_telemetry() {
+        let error = client::CodexError {
+            status: 400,
+            message: "Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue.".to_string(),
+            detail: Some(websocket::WEBSOCKET_CONNECTION_LIFETIME_DETAIL.to_string()),
+            retry_after: None,
+            origin: client::CodexErrorOrigin::WebSocket,
+        };
+
+        assert!(retryable_live_start_codex_error(&error));
+        assert_eq!(live_recovery_error_kind(&error), "connection_lifetime");
+        assert_eq!(codex_error_message(&error), error.message);
+        let fields = live_recovery_fields(
+            &live_test_context("connection-lifetime-telemetry"),
+            LiveRecoveryRoute {
+                configured_transport: config::CodexTransport::WebSocket,
+                actual_transport: websocket::CodexLiveTransport::WebSocket,
+            },
+            "pre_output",
+            &error,
+        );
+        assert_eq!(
+            fields.get("errorKind"),
+            Some(&serde_json::json!("connection_lifetime"))
+        );
+        assert!(!fields.contains_key("message"));
+        assert!(!fields.contains_key("error"));
     }
 
     #[test]
