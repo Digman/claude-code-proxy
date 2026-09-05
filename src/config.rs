@@ -701,8 +701,9 @@ pub fn codex_previous_response_id() -> bool {
     false
 }
 
-/// Routes `gpt-5.6-sol` and `gpt-5.6-terra` through the full Codex Responses
-/// lane when enabled. `gpt-5.6-luna` remains Lite-only at the lane selector.
+/// Routes `gpt-5.6-sol`, `gpt-5.6-terra`, and `gpt-6-astra` through the full
+/// Codex Responses lane when enabled. `gpt-5.6-luna` remains Lite-only at the
+/// lane selector.
 pub fn codex_full_lane() -> bool {
     let env: HashMap<_, _> = std::env::vars().collect();
     if let Some(raw) = env.get("CCP_CODEX_FULL_LANE") {

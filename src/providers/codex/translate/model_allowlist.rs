@@ -14,6 +14,7 @@ pub const ALLOWED_MODELS: &[&str] = &[
     "gpt-5.6-luna",
     "gpt-5.6-sol",
     "gpt-5.6-terra",
+    "gpt-6-astra",
 ];
 
 pub const MODEL_ALIASES: &[(&str, &str)] = &[
@@ -116,10 +117,10 @@ pub fn assert_allowed_model(model: &str) -> Result<(), ModelNotAllowedError> {
     }
 }
 
-/// The gpt-5.6 family defaults to Responses Lite, whose protocol requires
-/// serialized tool calls. The opt-in full lane enables parallel tool calls for
-/// Sol and Terra; Luna remains Lite-only because the full lane resolves it to
-/// an unavailable `-free` model.
+/// The gpt-5.6 family and gpt-6-astra default to Responses Lite, whose
+/// protocol requires serialized tool calls. The opt-in full lane enables
+/// parallel tool calls for Sol, Terra, and Astra; Luna remains Lite-only at
+/// the lane selector, while hosted web_search uses full Responses.
 pub fn uses_responses_lite(model: &str) -> bool {
     uses_responses_lite_with_full_lane(model, config::codex_full_lane())
 }
@@ -127,7 +128,7 @@ pub fn uses_responses_lite(model: &str) -> bool {
 fn uses_responses_lite_with_full_lane(model: &str, full_lane: bool) -> bool {
     match model {
         "gpt-5.6-luna" => true,
-        "gpt-5.6-sol" | "gpt-5.6-terra" => !full_lane,
+        "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-6-astra" => !full_lane,
         _ => false,
     }
 }
@@ -166,8 +167,13 @@ mod tests {
     }
 
     #[test]
-    fn responses_lite_defaults_for_56_family_only() {
-        for model in ["gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra"] {
+    fn responses_lite_defaults_for_56_family_and_gpt_6_astra() {
+        for model in [
+            "gpt-5.6-luna",
+            "gpt-5.6-sol",
+            "gpt-5.6-terra",
+            "gpt-6-astra",
+        ] {
             assert!(uses_responses_lite_with_full_lane(model, false));
         }
         for model in ["gpt-5.3-codex", "gpt-5.4", "gpt-5.5"] {
@@ -176,9 +182,10 @@ mod tests {
     }
 
     #[test]
-    fn full_lane_enables_sol_and_terra_but_not_luna() {
+    fn full_lane_selector_enables_sol_terra_and_astra() {
         assert!(!uses_responses_lite_with_full_lane("gpt-5.6-sol", true));
         assert!(!uses_responses_lite_with_full_lane("gpt-5.6-terra", true));
+        assert!(!uses_responses_lite_with_full_lane("gpt-6-astra", true));
         assert!(uses_responses_lite_with_full_lane("gpt-5.6-luna", true));
     }
 
@@ -226,9 +233,14 @@ mod tests {
 
     #[test]
     fn fast_suffix_adds_priority() {
-        let r = resolve_model_request("gpt-5.6-sol-fast");
-        assert_eq!(r.model, "gpt-5.6-sol");
-        assert_eq!(r.service_tier, Some(ServiceTier::Priority));
+        for (requested, resolved) in [
+            ("gpt-5.6-sol-fast", "gpt-5.6-sol"),
+            ("gpt-6-astra-fast", "gpt-6-astra"),
+        ] {
+            let r = resolve_model_request(requested);
+            assert_eq!(r.model, resolved);
+            assert_eq!(r.service_tier, Some(ServiceTier::Priority));
+        }
     }
 
     #[test]
