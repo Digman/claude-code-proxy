@@ -507,6 +507,7 @@ fn parse_tools(
                 "input_schema",
                 "cache_control",
                 "eager_input_streaming",
+                "defer_loading",
                 "max_uses",
                 "type",
                 "allowed_domains",
@@ -526,6 +527,14 @@ fn parse_tools(
             .is_some_and(|value| !value.is_null() && !value.is_boolean())
         {
             anyhow::bail!("tool eager_input_streaming must be boolean");
+        }
+        // Claude Code uses this client-side hint for deferred tool loading;
+        // Grok has no equivalent wire field, so validate and discard it.
+        if obj
+            .get("defer_loading")
+            .is_some_and(|value| !value.is_null() && !value.is_boolean())
+        {
+            anyhow::bail!("tool defer_loading must be boolean");
         }
         let name = obj
             .get("name")
@@ -1671,6 +1680,116 @@ mod tests {
         }))
         .unwrap();
         assert!(translate_request(&request, "grok-4.5".into()).is_err());
+    }
+
+    #[test]
+    fn grok_translation_accepts_defer_loading_without_forwarding_it() {
+        for model in crate::registry::GROK_MODELS {
+            for defer_loading in [Value::Bool(true), Value::Bool(false), Value::Null] {
+                for hosted_search in [false, true] {
+                    let mut request: MessagesRequest = serde_json::from_value(serde_json::json!({
+                        "model": model,
+                        "messages": [{"role":"user","content":"hello"}],
+                        "tools": [{
+                            "name":"lookup",
+                            "description":"Look up a record",
+                            "input_schema":{
+                                "type":"object",
+                                "properties":{"defer_loading":{"type":"boolean"}}
+                            },
+                            "defer_loading":defer_loading,
+                            "eager_input_streaming":true,
+                            "cache_control":{"type":"ephemeral"}
+                        }]
+                    }))
+                    .unwrap();
+                    let original_tools = request.extra["tools"].clone();
+                    let translated = translate_search(&request, model, hosted_search);
+                    assert!(translated["tools"][0].get("defer_loading").is_none());
+                    assert_eq!(request.extra["tools"], original_tools);
+
+                    request.extra["tools"][0]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("defer_loading");
+                    assert_eq!(translated, translate_search(&request, model, hosted_search));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grok_translation_rejects_malformed_defer_loading() {
+        for defer_loading in [
+            serde_json::json!("true"),
+            serde_json::json!(0),
+            serde_json::json!([]),
+            serde_json::json!({}),
+        ] {
+            let request: MessagesRequest = serde_json::from_value(serde_json::json!({
+                "model":"grok-4.6",
+                "messages":[{"role":"user","content":"hello"}],
+                "tools":[{
+                    "name":"lookup",
+                    "input_schema":{"type":"object"},
+                    "defer_loading":defer_loading
+                }]
+            }))
+            .unwrap();
+            let error = translate_request_with_options(
+                &request,
+                "grok-4.6".into(),
+                crate::config::GrokToolImageMode::Omit,
+                false,
+            )
+            .unwrap_err();
+            assert_eq!(error.to_string(), "tool defer_loading must be boolean");
+        }
+    }
+
+    #[test]
+    fn grok_translation_preserves_deferred_tool_round_trip() {
+        let request: MessagesRequest = serde_json::from_value(serde_json::json!({
+            "model":"grok-4.6",
+            "tools":[{
+                "name":"lookup",
+                "input_schema":{"type":"object"},
+                "defer_loading":true
+            }],
+            "tool_choice":{"type":"tool","name":"lookup"},
+            "messages":[
+                {"role":"user","content":"look it up"},
+                {"role":"assistant","content":[
+                    {"type":"tool_use","id":"call_1","name":"lookup","input":{"q":"record"}}
+                ]},
+                {"role":"user","content":[{
+                    "type":"tool_result","tool_use_id":"call_1","content":[
+                        {"type":"text","text":"found"},
+                        {"type":"tool_reference","tool_name":"lookup"}
+                    ]
+                }]}
+            ]
+        }))
+        .unwrap();
+        let translated = translate_client_search(&request, "grok-4.6");
+        assert_eq!(translated["tools"][0]["name"], "lookup");
+        assert!(translated["tools"][0].get("defer_loading").is_none());
+        assert_eq!(
+            translated["tool_choice"],
+            serde_json::json!({"type":"function","name":"lookup"})
+        );
+        assert_eq!(
+            translated["input"][1],
+            serde_json::json!({
+                "type":"function_call","call_id":"call_1","name":"lookup","arguments":"{\"q\":\"record\"}"
+            })
+        );
+        assert_eq!(
+            translated["input"][2],
+            serde_json::json!({
+                "type":"function_call_output","call_id":"call_1","output":"found"
+            })
+        );
     }
 
     #[test]
