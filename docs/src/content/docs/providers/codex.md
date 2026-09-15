@@ -126,6 +126,39 @@ While the native request is active, the monitor shows `compacting`. Structured l
 
 `CCP_CODEX_RESPONSES_API=1` enables both `POST /v1/responses` and `POST /v1/chat/completions`. The setting is under Codex configuration, but the routes also accept Kimi, Grok, OpenCode Go, and Cursor models.
 
+### Use Codex CLI through the proxy
+
+Configure Codex CLI's Responses provider to use the proxy's local OpenAI-compatible base URL:
+
+```toml
+model_provider = "ccp"
+
+[model_providers.ccp]
+name = "claude-code-proxy"
+base_url = "http://127.0.0.1:18765/v1"
+wire_api = "responses"
+requires_openai_auth = true
+supports_websockets = false
+```
+
+The proxy ignores the incoming API key and uses the ChatGPT subscription saved by
+`claude-code-proxy codex auth login`. If the Codex CLI requires an API key for the
+provider, a local placeholder is sufficient; do not put the ChatGPT OAuth token in
+`config.toml`. Keep the provider ID stable when switching between direct and proxy
+endpoints so Codex can preserve its session identity.
+
+For native Responses requests, temporary HTTP `429`/`529` capacity responses and
+matching capacity/overload SSE failures are retried before any response bytes are
+sent to Codex CLI. The retry budget is bounded to 20 total attempts and uses the
+proxy's exponential backoff. Once semantic output has been sent, the proxy never
+replays it; a later capacity failure closes the stream so Codex CLI can perform its
+own network-level retry.
+
+The native relay treats `stream: true` as an SSE request even when ChatGPT omits
+`Content-Type: text/event-stream`. It also recognizes an explicit event-stream
+content type, preserves SSE framing, and records the upstream response shape in the
+`native_cli_response_shape` log event.
+
 The Responses route preserves native JSON or SSE response bodies for registered Codex models. The Chat Completions route translates standard text messages, reasoning effort, JSON object or JSON Schema output, and buffered or streaming responses. Its omitted reasoning effort defaults to `medium`; the proxy-wide Codex effort override still takes precedence.
 
 The proxy replaces incoming credentials with stored Codex auth for both routes. Response retrieval or deletion, function calling through Chat Completions, and WebSocket ingress are outside their scope. See [HTTP API](/reference/http-api/) for supported Chat Completions fields and error behavior.

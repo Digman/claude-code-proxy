@@ -256,6 +256,78 @@ pub(crate) fn event_error(payload: &Value) -> Option<&Value> {
         })
 }
 
+/// Returns whether an upstream failure represents temporary model capacity or
+/// overload rather than a permanent request/account error.
+///
+/// Native Codex responses may report this as a 200 SSE terminal event instead
+/// of an HTTP error, so callers must inspect the event payload before forwarding
+/// any response bytes to the client.
+pub(crate) fn is_capacity_or_overload_failure(payload: &Value) -> bool {
+    let event_type = payload.get("type").and_then(Value::as_str);
+    let response_status = payload.pointer("/response/status").and_then(Value::as_str);
+    let error = event_error(payload);
+    if !matches!(
+        event_type,
+        Some("response.failed" | "response.error" | "error")
+    ) && response_status != Some("failed")
+        && error.is_none()
+    {
+        return false;
+    }
+
+    let error = error.unwrap_or(payload);
+    let code = error.get("code").and_then(Value::as_str);
+    if matches!(
+        code,
+        Some(
+            "insufficient_quota"
+                | "usage_not_included"
+                | "context_length_exceeded"
+                | "cyber_policy"
+                | "invalid_prompt"
+                | "bio_policy"
+        )
+    ) {
+        return false;
+    }
+
+    let status = numeric_status(payload).or_else(|| error.get("status").and_then(Value::as_u64));
+    if status.is_some_and(|status| matches!(status, 401 | 403)) {
+        return false;
+    }
+    if status.is_some_and(|status| matches!(status, 429 | 529)) {
+        return true;
+    }
+
+    let error_type = error.get("type").and_then(Value::as_str);
+    if matches!(error_type, Some("overloaded_error" | "service_unavailable")) {
+        return true;
+    }
+
+    if matches!(
+        code,
+        Some(
+            "server_is_overloaded"
+                | "model_at_capacity"
+                | "service_unavailable"
+                | "usage_limit_reached"
+                | "overloaded_error"
+        )
+    ) {
+        return true;
+    }
+
+    error
+        .get("message")
+        .and_then(Value::as_str)
+        .is_some_and(|message| {
+            let message = message.to_ascii_lowercase();
+            message.contains("at capacity")
+                || message.contains("servers are currently overloaded")
+                || message.contains("temporarily unavailable")
+        })
+}
+
 pub(crate) fn is_websocket_connection_lifetime_message(message: &str) -> bool {
     let message = message.to_ascii_lowercase();
     message.contains("websocket connection limit reached")
@@ -396,7 +468,18 @@ pub(crate) fn classify_event_failure(payload: &Value) -> Option<CodexEventFailur
         CodexFailureKind::Permanent
     } else if websocket_connection_lifetime {
         CodexFailureKind::Transient
-    } else if matches!(code, Some("server_is_overloaded" | "slow_down")) {
+    } else if matches!(
+        code,
+        Some(
+            "server_is_overloaded"
+                | "slow_down"
+                | "model_at_capacity"
+                | "service_unavailable"
+                | "usage_limit_reached"
+        )
+    ) || lower.contains("at capacity")
+        || lower.contains("servers are currently overloaded")
+    {
         CodexFailureKind::Overloaded
     } else if explicit_status == Some(429) || lower.contains("rate limit") {
         CodexFailureKind::RateLimit
@@ -910,6 +993,43 @@ mod tests {
             classify_stream_event(&payload),
             CodexStreamEventKind::TerminalSuccess
         );
+    }
+
+    #[test]
+    fn capacity_messages_are_retryable_without_numeric_status() {
+        for payload in [
+            serde_json::json!({
+                "type": "response.failed",
+                "response": {
+                    "error": {
+                        "code": "model_at_capacity",
+                        "message": "Selected model is at capacity. Please try a different model"
+                    }
+                }
+            }),
+            serde_json::json!({
+                "type": "response.failed",
+                "response": {
+                    "error": {"message": "servers are currently overloaded"}
+                }
+            }),
+            serde_json::json!({
+                "type": "error",
+                "error": {"code": "service_unavailable", "message": "try again"}
+            }),
+        ] {
+            assert!(is_capacity_or_overload_failure(&payload));
+        }
+    }
+
+    #[test]
+    fn capacity_detection_does_not_retry_permanent_account_failures() {
+        for code in ["insufficient_quota", "usage_not_included"] {
+            assert!(!is_capacity_or_overload_failure(&serde_json::json!({
+                "type": "response.failed",
+                "response": {"error": {"code": code, "message": "at capacity"}}
+            })));
+        }
     }
 
     #[test]
