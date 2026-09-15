@@ -262,6 +262,7 @@ impl WebSocketProxyConfig {
             message: error.message,
             detail: None,
             retry_after: None,
+            usage_limit: None,
             origin: CodexErrorOrigin::WebSocketHandshake,
         })?;
         if !http_url.starts_with("https://") {
@@ -953,6 +954,7 @@ pub(super) async fn codex_websocket_request(
         message: e.message,
         detail: None,
         retry_after: None,
+        usage_limit: None,
         origin: CodexErrorOrigin::WebSocketHandshake,
     })?;
     let body_json = serde_json::to_string(body_value).unwrap_or_default();
@@ -1040,6 +1042,7 @@ pub(super) async fn codex_websocket_request(
                 message: format!("WebSocket send error: {error}"),
                 detail: None,
                 retry_after: None,
+                usage_limit: None,
                 origin: CodexErrorOrigin::WebSocket,
             }
         })?;
@@ -1087,6 +1090,7 @@ pub(super) async fn codex_websocket_request(
             message: "Previous response not found".to_string(),
             detail: Some("previous_response_not_found".to_string()),
             retry_after: None,
+            usage_limit: None,
             origin: CodexErrorOrigin::WebSocket,
         });
     }
@@ -1224,6 +1228,7 @@ pub(super) async fn prepare_codex_websocket(
         message: error.message,
         detail: None,
         retry_after: None,
+        usage_limit: None,
         origin: CodexErrorOrigin::WebSocketHandshake,
     })?;
     let requires_origin = continuation
@@ -1275,6 +1280,7 @@ fn pooled_validation_error(failure: PooledValidationFailure) -> CodexError {
         message: format!("WebSocket pooled connection validation failed: {failure}"),
         detail: None,
         retry_after: None,
+        usage_limit: None,
         origin: CodexErrorOrigin::WebSocketHandshake,
     }
 }
@@ -1325,6 +1331,7 @@ pub(super) fn start_codex_websocket_events(
                     message: format!("WebSocket send error: {error}"),
                     detail: None,
                     retry_after: None,
+                    usage_limit: None,
                     origin: CodexErrorOrigin::WebSocket,
                 }))
                 .await;
@@ -1374,6 +1381,7 @@ pub(super) async fn codex_websocket_event_stream(
         message: "Failed to serialize WebSocket request".to_string(),
         detail: Some(error.to_string()),
         retry_after: None,
+        usage_limit: None,
         origin: CodexErrorOrigin::WebSocketHandshake,
     })?;
     let ready = prepare_codex_websocket(
@@ -1402,6 +1410,7 @@ fn connection_lifetime_error(status: u16, message: &str, origin: CodexErrorOrigi
         message: message.to_string(),
         detail: Some(WEBSOCKET_CONNECTION_LIFETIME_DETAIL.to_string()),
         retry_after: None,
+        usage_limit: None,
         origin,
     }
 }
@@ -1416,6 +1425,7 @@ fn connection_lifetime_event_error(payload: &serde_json::Value) -> Option<CodexE
         message: failure.message,
         detail: Some(WEBSOCKET_CONNECTION_LIFETIME_DETAIL.to_string()),
         retry_after: failure.retry_after,
+        usage_limit: None,
         origin: CodexErrorOrigin::WebSocket,
     })
 }
@@ -1430,6 +1440,7 @@ fn continuation_socket_missing_error() -> CodexError {
         message: "Previous response socket is no longer available".to_string(),
         detail: Some(WEBSOCKET_CONTINUATION_SOCKET_MISSING_DETAIL.to_string()),
         retry_after: None,
+        usage_limit: None,
         origin: CodexErrorOrigin::WebSocketHandshake,
     }
 }
@@ -1440,6 +1451,7 @@ fn missing_terminal_error() -> CodexError {
         message: "WebSocket connection closed before terminal Codex response event".to_string(),
         detail: Some(WEBSOCKET_MISSING_TERMINAL_DETAIL.to_string()),
         retry_after: None,
+        usage_limit: None,
         origin: CodexErrorOrigin::WebSocket,
     }
 }
@@ -1456,6 +1468,7 @@ fn quota_or_websocket_error(
         message: failure.message.clone(),
         detail: Some(failure.message.clone()),
         retry_after: failure.retry_after.clone(),
+        usage_limit: None,
         origin: CodexErrorOrigin::WebSocket,
     }
 }
@@ -1482,6 +1495,7 @@ fn websocket_stream_error(error: WebSocketError) -> CodexError {
         message: format!("WebSocket stream error: {error}"),
         detail,
         retry_after: None,
+        usage_limit: None,
         origin: CodexErrorOrigin::WebSocket,
     }
 }
@@ -1492,6 +1506,7 @@ fn websocket_keepalive_error(error: String) -> CodexError {
         message: format!("WebSocket keepalive error: {error}"),
         detail: Some(WEBSOCKET_KEEPALIVE_FAILURE_DETAIL.to_string()),
         retry_after: None,
+        usage_limit: None,
         origin: CodexErrorOrigin::WebSocket,
     }
 }
@@ -1503,6 +1518,7 @@ fn response_timeout_error(response_started: bool, timeout_ms: u64) -> CodexError
             message: format!("WebSocket idle timeout after {timeout_ms}ms"),
             detail: Some(WEBSOCKET_RESPONSE_IDLE_TIMEOUT_DETAIL.to_string()),
             retry_after: None,
+            usage_limit: None,
             origin: CodexErrorOrigin::WebSocket,
         }
     } else {
@@ -1511,6 +1527,7 @@ fn response_timeout_error(response_started: bool, timeout_ms: u64) -> CodexError
             message: format!("WebSocket response start timeout after {timeout_ms}ms"),
             detail: Some(WEBSOCKET_RESPONSE_START_TIMEOUT_DETAIL.to_string()),
             retry_after: None,
+            usage_limit: None,
             origin: CodexErrorOrigin::WebSocket,
         }
     }
@@ -1629,6 +1646,7 @@ fn websocket_protocol_error(message: &str) -> CodexError {
         message: message.to_string(),
         detail: None,
         retry_after: None,
+        usage_limit: None,
         origin: CodexErrorOrigin::WebSocketHandshake,
     }
 }
@@ -1761,6 +1779,7 @@ fn reqwest_handshake_error(error: reqwest::Error) -> CodexError {
         message: message.to_string(),
         detail: proxy_tunnel_rejected.then(|| WEBSOCKET_PROXY_TUNNEL_REJECTED_DETAIL.to_string()),
         retry_after: None,
+        usage_limit: None,
         origin: CodexErrorOrigin::WebSocketHandshake,
     }
 }
@@ -1857,6 +1876,7 @@ fn tunnel_error(status: u16, retry_after: Option<String>) -> CodexError {
             Some(WEBSOCKET_PROXY_TUNNEL_REJECTED_DETAIL.to_string())
         },
         retry_after,
+        usage_limit: None,
         origin: CodexErrorOrigin::WebSocketHandshake,
     }
 }
@@ -1867,6 +1887,7 @@ fn invalid_tunnel_response(message: &str) -> CodexError {
         message: message.to_string(),
         detail: Some(WEBSOCKET_PROXY_TUNNEL_REJECTED_DETAIL.to_string()),
         retry_after: None,
+        usage_limit: None,
         origin: CodexErrorOrigin::WebSocketHandshake,
     }
 }
@@ -1932,6 +1953,7 @@ async fn establish_connect_tunnel(
         message: "WebSocket proxy tunnel request failed".to_string(),
         detail: None,
         retry_after: None,
+        usage_limit: None,
         origin: CodexErrorOrigin::WebSocketHandshake,
     })?;
 
@@ -1990,6 +2012,7 @@ async fn tls_connect(
             message: format!("WebSocket TLS connection to {peer} failed"),
             detail: None,
             retry_after: None,
+            usage_limit: None,
             origin: CodexErrorOrigin::WebSocketHandshake,
         })?;
     Ok(Box::new(stream))
@@ -2016,6 +2039,7 @@ async fn connect_to_http_proxy(
             message: "WebSocket proxy connection failed".to_string(),
             detail: None,
             retry_after: None,
+            usage_limit: None,
             origin: CodexErrorOrigin::WebSocketHandshake,
         })?;
     let stream: BoxedWebSocketIo = Box::new(stream);
@@ -2060,6 +2084,7 @@ fn tungstenite_handshake_error(error: tokio_tungstenite::tungstenite::Error) -> 
             message: format!("WebSocket upgrade rejected with status {status}"),
             detail: Some(GENERIC_HANDSHAKE_ERROR_DETAIL.to_string()),
             retry_after,
+            usage_limit: None,
             origin: CodexErrorOrigin::WebSocketHandshake,
         };
     }
@@ -2068,6 +2093,7 @@ fn tungstenite_handshake_error(error: tokio_tungstenite::tungstenite::Error) -> 
         message: "WebSocket upgrade request failed".to_string(),
         detail: None,
         retry_after: None,
+        usage_limit: None,
         origin: CodexErrorOrigin::WebSocketHandshake,
     }
 }
@@ -2141,6 +2167,7 @@ async fn connect_via_http_upgrade(
         message: error.message,
         detail: None,
         retry_after: None,
+        usage_limit: None,
         origin: CodexErrorOrigin::WebSocketHandshake,
     })?;
     let websocket_key = generate_key();
@@ -2179,6 +2206,7 @@ async fn connect_via_http_upgrade(
             message: format!("WebSocket upgrade rejected with status {status}"),
             detail: Some(detail),
             retry_after,
+            usage_limit: None,
             origin: CodexErrorOrigin::WebSocketHandshake,
         });
     }
@@ -2473,6 +2501,7 @@ where
                     message: "WebSocket binary frames not supported".to_string(),
                     detail: None,
                     retry_after: None,
+                    usage_limit: None,
                     origin: CodexErrorOrigin::WebSocket,
                 });
             }
@@ -2630,6 +2659,7 @@ where
                             message: "Previous response not found".to_string(),
                             detail: Some("previous_response_not_found".to_string()),
                             retry_after: None,
+                            usage_limit: None,
                             origin: CodexErrorOrigin::WebSocket,
                         }));
                     } else {
@@ -2650,6 +2680,7 @@ where
                     message: "WebSocket binary frames not supported".to_string(),
                     detail: None,
                     retry_after: None,
+                    usage_limit: None,
                     origin: CodexErrorOrigin::WebSocket,
                 }));
                 break;
@@ -2824,6 +2855,7 @@ mod tests {
             message: format!("handshake failed with status {status}"),
             detail: None,
             retry_after: None,
+            usage_limit: None,
             origin: CodexErrorOrigin::WebSocketHandshake,
         }
     }
@@ -3463,6 +3495,7 @@ mod tests {
                             message: "second forbidden".to_string(),
                             detail: Some("second-detail".to_string()),
                             retry_after: Some("7".to_string()),
+                            usage_limit: None,
                             origin: CodexErrorOrigin::WebSocketHandshake,
                         }))
                     }

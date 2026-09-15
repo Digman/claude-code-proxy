@@ -121,6 +121,7 @@ impl CodexNativeBackend {
                                 message: failure.message.clone(),
                                 detail: Some(failure.message),
                                 retry_after: failure.retry_after,
+                                usage_limit: None,
                                 origin: CodexErrorOrigin::BufferedHttp,
                             });
                         }
@@ -678,6 +679,7 @@ fn native_stream_read_error(message: &str) -> CodexError {
         message: message.to_string(),
         detail: Some("native_response_body".to_string()),
         retry_after: None,
+        usage_limit: None,
         origin: CodexErrorOrigin::Http,
     }
 }

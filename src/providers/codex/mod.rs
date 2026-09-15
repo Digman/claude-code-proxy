@@ -22,7 +22,7 @@ use axum::Json;
 use axum::body::Body;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use http::StatusCode;
+use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -43,8 +43,8 @@ use self::auth::manager::CodexAuthManager;
 use self::auth::token_store::file_store;
 use self::client::CodexHttpClient;
 use self::compaction::{
-    CompactionAttempt, abort_compaction_attempt, activate_compaction, apply_compaction_replay,
-    begin_compaction, request_compaction, store_compaction,
+    CompactionAttempt, CompactionError, abort_compaction_attempt, activate_compaction,
+    apply_compaction_replay, begin_compaction, request_compaction, store_compaction,
 };
 use self::continuation::{
     ContinuationReservation, abort_continuation_for_owner, continuation_candidate_for_owner,
@@ -263,6 +263,16 @@ impl CodexProvider {
                             Some("compaction state was superseded or exceeded the in-memory limit"),
                         );
                     }
+                }
+                Err(CompactionError::Upstream(error)) if error.usage_limit.is_some() => {
+                    abort_compaction_attempt(Some(session_id), Some(attempt));
+                    log_compaction_event(
+                        "server_compaction_failed",
+                        &ctx,
+                        translated.input.len(),
+                        Some(&error.to_string()),
+                    );
+                    return map_codex_error_to_response(&error);
                 }
                 Err(error) => {
                     abort_compaction_attempt(Some(session_id), Some(attempt));
@@ -825,6 +835,7 @@ fn premature_live_stream_end_error(
         message: "Upstream event stream closed before terminal Codex response event".to_string(),
         detail: Some(websocket::WEBSOCKET_MISSING_TERMINAL_DETAIL.to_string()),
         retry_after: None,
+        usage_limit: None,
         origin: live_transport_error_origin(actual_transport),
     }
 }
@@ -1427,6 +1438,17 @@ async fn live_stream_response_once(
         {
             Ok(result) => result,
             Err(message) => {
+                // A spent subscription window reopens hours from now, so the
+                // retry budget can only burn the request down to the same 429.
+                // Report it once, with the reset clock upstream supplied.
+                if let Some(limit) = events::usage_limit_from_event(&payload) {
+                    abort_request_state(
+                        ctx.session_id.as_deref(),
+                        &request_continuation,
+                        compaction.attempt,
+                    );
+                    return LiveStreamStart::Response(usage_limit_response(&limit));
+                }
                 if let Some(failure) = events::classify_event_failure(&payload) {
                     if failure.retryable() {
                         return provider_retry(
@@ -1525,6 +1547,7 @@ async fn live_stream_response_once(
             message: "WebSocket connection closed before terminal Codex response event".to_string(),
             detail: Some(websocket::WEBSOCKET_MISSING_TERMINAL_DETAIL.to_string()),
             retry_after: None,
+            usage_limit: None,
             origin: client::CodexErrorOrigin::WebSocket,
         },
     )
@@ -1538,6 +1561,7 @@ fn empty_live_completion_error(
         message: "Codex completed without producing output".to_string(),
         detail: Some(EMPTY_CODEX_COMPLETION_DETAIL.to_string()),
         retry_after: None,
+        usage_limit: None,
         origin: live_transport_error_origin(actual_transport),
     }
 }
@@ -1842,6 +1866,7 @@ fn empty_buffered_completion_error() -> client::CodexError {
         message: "Codex completed without producing output".to_string(),
         detail: Some(EMPTY_CODEX_COMPLETION_DETAIL.to_string()),
         retry_after: None,
+        usage_limit: None,
         origin: match config::codex_transport() {
             config::CodexTransport::Http => client::CodexErrorOrigin::BufferedHttp,
             _ => client::CodexErrorOrigin::BufferedWebSocket,
@@ -2028,6 +2053,7 @@ fn codex_event_failure_error(
         message: failure.message.clone(),
         detail: Some(failure.message.clone()),
         retry_after: failure.retry_after.clone(),
+        usage_limit: None,
         origin,
     }
 }
@@ -2085,7 +2111,52 @@ fn update_continuation_from_upstream(
 // Error mapping
 // ---------------------------------------------------------------------------
 
+/// Answer a spent subscription window with the rate limit headers the client
+/// reads, so it can name the exhausted window and show when it reopens.
+///
+/// `Retry-After` is deliberately absent: clients sleep for its full value, and
+/// here that is hours. `x-should-retry: false` stops the retry loop instead,
+/// which is the honest signal — a spent window does not reopen on a backoff.
+fn usage_limit_response(limit: &events::CodexUsageLimit) -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        HeaderName::from_static("x-should-retry"),
+        HeaderValue::from_static("false"),
+    );
+    headers.insert(
+        HeaderName::from_static("anthropic-ratelimit-unified-status"),
+        HeaderValue::from_static("rejected"),
+    );
+    if let Some(resets_at) = limit.resets_at
+        && let Ok(value) = HeaderValue::from_str(&resets_at.to_string())
+    {
+        headers.insert(
+            HeaderName::from_static("anthropic-ratelimit-unified-reset"),
+            value,
+        );
+    }
+    if let Some(window) = limit.window {
+        headers.insert(
+            HeaderName::from_static("anthropic-ratelimit-unified-representative-claim"),
+            HeaderValue::from_static(window.claim()),
+        );
+    }
+
+    (
+        headers,
+        json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_error",
+            &limit.message,
+        ),
+    )
+        .into_response()
+}
+
 fn map_codex_error_to_response(err: &client::CodexError) -> Response {
+    if let Some(limit) = err.usage_limit.as_ref() {
+        return usage_limit_response(limit);
+    }
     let message = codex_error_message(err);
     if is_context_window_overflow(message) {
         return map_codex_failure_to_response(message);
@@ -2704,6 +2775,7 @@ mod tests {
                 message: message.to_string(),
                 detail: Some(detail.to_string()),
                 retry_after: None,
+                usage_limit: None,
                 origin: client::CodexErrorOrigin::WebSocket,
             }),
             message,
@@ -2903,6 +2975,7 @@ mod tests {
             message: "WebSocket stream error: connection reset".to_string(),
             detail: Some(websocket::WEBSOCKET_STREAM_TRANSPORT_ERROR_DETAIL.to_string()),
             retry_after: None,
+            usage_limit: None,
             origin: client::CodexErrorOrigin::WebSocket,
         }))
         .await
@@ -3136,6 +3209,7 @@ mod tests {
             message: message.to_string(),
             detail: Some(websocket::WEBSOCKET_STREAM_TRANSPORT_ERROR_DETAIL.to_string()),
             retry_after: None,
+            usage_limit: None,
             origin: client::CodexErrorOrigin::WebSocket,
         }))
         .await
@@ -3224,6 +3298,7 @@ mod tests {
             message: "invalid request".to_string(),
             detail: Some("invalid request".to_string()),
             retry_after: Some("7".to_string()),
+            usage_limit: None,
             origin: client::CodexErrorOrigin::WebSocketHandshake,
         };
         let response = map_codex_error_to_response(&err);
@@ -3241,6 +3316,7 @@ mod tests {
             message: "WebSocket connect error: HTTP error: 502 Bad Gateway".to_string(),
             detail: None,
             retry_after: None,
+            usage_limit: None,
             origin: client::CodexErrorOrigin::WebSocket,
         };
 
@@ -3281,6 +3357,7 @@ mod tests {
                 message: "timeout wording does not control retry".to_string(),
                 detail: Some(detail.to_string()),
                 retry_after: None,
+                usage_limit: None,
                 origin: client::CodexErrorOrigin::WebSocket,
             };
 
@@ -3426,6 +3503,7 @@ mod tests {
             message: "WebSocket idle timeout after 300000ms".to_string(),
             detail: Some(websocket::WEBSOCKET_RESPONSE_IDLE_TIMEOUT_DETAIL.to_string()),
             retry_after: None,
+            usage_limit: None,
             origin: client::CodexErrorOrigin::WebSocket,
         };
         let (tx, rx) = tokio::sync::mpsc::channel(1);
@@ -3458,6 +3536,7 @@ mod tests {
             message: "timeout wording does not control retry".to_string(),
             detail: Some(websocket::WEBSOCKET_RESPONSE_IDLE_TIMEOUT_DETAIL.to_string()),
             retry_after: None,
+            usage_limit: None,
             origin: client::CodexErrorOrigin::Http,
         };
 
@@ -3477,6 +3556,7 @@ mod tests {
             message: message.to_string(),
             detail: Some(websocket::WEBSOCKET_STREAM_TRANSPORT_ERROR_DETAIL.to_string()),
             retry_after: None,
+            usage_limit: None,
             origin: client::CodexErrorOrigin::WebSocket,
         };
 
@@ -3497,6 +3577,7 @@ mod tests {
             .to_string(),
             detail: Some(websocket::WEBSOCKET_STREAM_TRANSPORT_ERROR_DETAIL.to_string()),
             retry_after: None,
+            usage_limit: None,
             origin: client::CodexErrorOrigin::WebSocket,
         };
 
@@ -3542,6 +3623,7 @@ mod tests {
             message: "structured failure".to_string(),
             detail: Some(websocket::WEBSOCKET_RESPONSE_IDLE_TIMEOUT_DETAIL.to_string()),
             retry_after: None,
+            usage_limit: None,
             origin: client::CodexErrorOrigin::WebSocket,
         };
         assert_eq!(live_recovery_error_kind(&error), "timeout");
@@ -3569,6 +3651,7 @@ mod tests {
             message: "Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue.".to_string(),
             detail: Some(websocket::WEBSOCKET_CONNECTION_LIFETIME_DETAIL.to_string()),
             retry_after: None,
+            usage_limit: None,
             origin: client::CodexErrorOrigin::WebSocket,
         };
 
@@ -3599,6 +3682,7 @@ mod tests {
             message: "Transport error reading Codex response body: connection reset".to_string(),
             detail: Some("http_response_body".to_string()),
             retry_after: None,
+            usage_limit: None,
             origin: client::CodexErrorOrigin::Http,
         };
 
@@ -3617,6 +3701,7 @@ mod tests {
             message: "WebSocket connect timeout after 15000ms".to_string(),
             detail: None,
             retry_after: None,
+            usage_limit: None,
             origin: client::CodexErrorOrigin::WebSocketHandshake,
         };
 
@@ -3630,6 +3715,7 @@ mod tests {
             message: "WebSocket proxy tunnel was rejected".to_string(),
             detail: Some(websocket::WEBSOCKET_PROXY_TUNNEL_REJECTED_DETAIL.to_string()),
             retry_after: None,
+            usage_limit: None,
             origin: client::CodexErrorOrigin::WebSocketHandshake,
         };
 
@@ -3643,6 +3729,7 @@ mod tests {
             message: "WebSocket keepalive error: test write failed".to_string(),
             detail: Some(websocket::WEBSOCKET_KEEPALIVE_FAILURE_DETAIL.to_string()),
             retry_after: None,
+            usage_limit: None,
             origin: client::CodexErrorOrigin::WebSocket,
         };
 
@@ -3678,7 +3765,7 @@ mod tests {
         session_id: &str,
         event: serde_json::Value,
         expected_attempts: usize,
-    ) -> StatusCode {
+    ) -> Response {
         let owner = ConversationIdentity::Main(session_id.to_string());
         continuation::clear_continuation_for_owner(Some(&owner));
         websocket::invalidate_codex_websocket_pool_owner(&owner);
@@ -3729,7 +3816,54 @@ mod tests {
             Vec::new()
         ));
         websocket::invalidate_codex_websocket_pool_owner(&owner);
-        response.status()
+        response
+    }
+
+    #[tokio::test]
+    async fn usage_limit_fast_fails_websocket_and_aborts_request_state() {
+        let _registry_guard = continuation::lock_continuation_registry_for_async_tests().await;
+        let _pool_guard = websocket::lock_codex_websocket_pool_for_tests().await;
+        let response = run_live_failure_case(
+            "live-usage-limit-cleanup",
+            serde_json::json!({
+                "type": "error",
+                "status_code": 429,
+                "error": {
+                    "type": "usage_limit_reached",
+                    "message": "The usage limit has been reached",
+                    "resets_at": 1788879437u64,
+                    "resets_in_seconds": 9568
+                },
+                "headers": {
+                    "X-Codex-Primary-Window-Minutes": "300",
+                    "X-Codex-Primary-Reset-After-Seconds": "9569",
+                    "X-Codex-Secondary-Window-Minutes": "10080",
+                    "X-Codex-Secondary-Reset-After-Seconds": "596369"
+                }
+            }),
+            1,
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()["x-should-retry"], "false");
+        assert_eq!(
+            response.headers()["anthropic-ratelimit-unified-status"],
+            "rejected"
+        );
+        assert_eq!(
+            response.headers()["anthropic-ratelimit-unified-reset"],
+            "1788879437"
+        );
+        assert_eq!(
+            response.headers()["anthropic-ratelimit-unified-representative-claim"],
+            "five_hour"
+        );
+        assert!(!response.headers().contains_key(http::header::RETRY_AFTER));
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["type"], "rate_limit_error");
+        assert_eq!(body["error"]["message"], "The usage limit has been reached");
     }
 
     #[tokio::test]
@@ -3942,7 +4076,8 @@ mod tests {
             }),
             11,
         )
-        .await;
+        .await
+        .status();
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     }
 
@@ -3966,7 +4101,8 @@ mod tests {
             }),
             1,
         )
-        .await;
+        .await
+        .status();
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     }
 
@@ -3989,7 +4125,8 @@ mod tests {
             }),
             1,
         )
-        .await;
+        .await
+        .status();
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
@@ -4016,11 +4153,14 @@ mod tests {
             emit_live_event(
                 &mut first_websocket,
                 &serde_json::json!({
-                    "type": "codex.rate_limits",
-                    "rate_limits": {
-                        "allowed": false,
-                        "limit_reached": true,
-                        "primary": {"reset_after_seconds": 0}
+                    "type": "response.failed",
+                    "response": {
+                        "status": "failed",
+                        "error": {
+                            "status": 429,
+                            "message": "rate limit exceeded",
+                            "retry_after_seconds": 0
+                        }
                     }
                 }),
             )

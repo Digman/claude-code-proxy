@@ -39,6 +39,11 @@ enum Commands {
         #[arg(long = "no-monitor", action = ArgAction::SetTrue)]
         no_monitor: bool,
     },
+    /// Attach a read-only dashboard to a running proxy
+    Monitor {
+        #[arg(long)]
+        url: Option<reqwest::Url>,
+    },
     /// Open the monitor TUI with mock data and no proxy server
     #[command(hide = true)]
     Demo,
@@ -105,13 +110,21 @@ fn main() -> Result<()> {
             match select_serve_mode(std::io::stdout().is_terminal(), no_monitor) {
                 ServeMode::Plain => {
                     print_server_banner(&bind_address, effective_port, &registry);
+                    let monitor = MonitorHandle::default();
+                    let egress_task = runtime.spawn(egress::refresh_codex_egress(monitor.clone()));
+                    let reset_credits_task =
+                        runtime.spawn(refresh_codex_reset_credits(monitor.clone()));
                     let pool_maintenance_task = runtime.spawn(maintain_codex_websocket_pool());
-                    let server_result = runtime.block_on(server::serve(ServerConfig {
+                    let server_result = runtime.block_on(run_service(ServerConfig {
                         bind_address,
                         port: effective_port,
-                        monitor: None,
+                        monitor: Some(monitor),
                     }));
+                    egress_task.abort();
+                    reset_credits_task.abort();
                     pool_maintenance_task.abort();
+                    let _ = runtime.block_on(egress_task);
+                    let _ = runtime.block_on(reset_credits_task);
                     let _ = runtime.block_on(pool_maintenance_task);
                     server_result.map_err(|err| anyhow::anyhow!(err))
                 }
@@ -177,6 +190,26 @@ fn main() -> Result<()> {
             let registry = Registry::with_default_alias();
             tui::run_mock_monitor(config::port(), &registry)
         }
+        Commands::Monitor { url } => {
+            let url = url.unwrap_or_else(|| {
+                format!("http://127.0.0.1:{}", config::port())
+                    .parse()
+                    .expect("local proxy URL")
+            });
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(2))
+                .build()?;
+            let monitor = runtime.block_on(
+                claude_code_proxy::monitor::remote::RemoteMonitor::connect(client, url.clone()),
+            )?;
+            tui::run_attached_monitor(|| monitor.snapshot(), url.to_string())?;
+            Ok(())
+        }
         Commands::Models { full } => {
             print_models(&Registry::with_default_alias(), full);
             Ok(())
@@ -185,6 +218,85 @@ fn main() -> Result<()> {
         Commands::Kimi { command } => run_provider_cli("kimi", command),
         Commands::Cursor { command } => run_provider_cli("cursor", command),
         Commands::Grok { command } => run_provider_cli("grok", command),
+    }
+}
+
+async fn run_service(config: ServerConfig) -> Result<()> {
+    let mut signals = ServiceShutdownSignals::new()?;
+    let (shutdown, stopped) = tokio::sync::oneshot::channel();
+    let server = server::serve_with_shutdown(config, async {
+        let _ = stopped.await;
+    });
+    tokio::pin!(server);
+    tokio::select! {
+        result = &mut server => result,
+        signal = signals.recv() => {
+            signal?;
+            let _ = shutdown.send(());
+            tokio::select! {
+                result = &mut server => result,
+                signal = signals.recv() => {
+                    signal?;
+                    std::process::exit(130);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+struct ServiceShutdownSignals {
+    interrupt: tokio::signal::unix::Signal,
+    terminate: tokio::signal::unix::Signal,
+}
+
+#[cfg(unix)]
+impl ServiceShutdownSignals {
+    fn new() -> std::io::Result<Self> {
+        Ok(Self {
+            interrupt: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?,
+            terminate: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?,
+        })
+    }
+
+    async fn recv(&mut self) -> std::io::Result<()> {
+        tokio::select! {
+            _ = self.interrupt.recv() => Ok(()),
+            _ = self.terminate.recv() => Ok(()),
+        }
+    }
+}
+
+#[cfg(windows)]
+struct ServiceShutdownSignals {
+    ctrl_c: tokio::signal::windows::CtrlC,
+}
+
+#[cfg(windows)]
+impl ServiceShutdownSignals {
+    fn new() -> std::io::Result<Self> {
+        Ok(Self {
+            ctrl_c: tokio::signal::windows::ctrl_c()?,
+        })
+    }
+
+    async fn recv(&mut self) -> std::io::Result<()> {
+        let _ = self.ctrl_c.recv().await;
+        Ok(())
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+struct ServiceShutdownSignals;
+
+#[cfg(not(any(unix, windows)))]
+impl ServiceShutdownSignals {
+    fn new() -> std::io::Result<Self> {
+        Ok(Self)
+    }
+
+    async fn recv(&mut self) -> std::io::Result<()> {
+        tokio::signal::ctrl_c().await
     }
 }
 
@@ -332,6 +444,17 @@ mod tests {
         let cli = Cli::try_parse_from(["claude-code-proxy", "demo"]).unwrap();
 
         assert!(matches!(cli.command, Some(Commands::Demo)));
+    }
+
+    #[tokio::test]
+    async fn shutdown_signal_setup_and_receive_preserve_io_results() {
+        fn assert_constructor(_: fn() -> std::io::Result<ServiceShutdownSignals>) {}
+        fn assert_io_future<F: std::future::Future<Output = std::io::Result<()>>>(_: &F) {}
+
+        assert_constructor(ServiceShutdownSignals::new);
+        let mut signals = ServiceShutdownSignals::new().unwrap();
+        let receive = signals.recv();
+        assert_io_future(&receive);
     }
 
     #[test]
