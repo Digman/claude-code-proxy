@@ -47,6 +47,9 @@ pub(crate) const CODEX_MODELS: &[&str] = &[
     "gpt-5.6-luna",
     "gpt-5.6-sol",
     "gpt-5.6-terra",
+    "gpt-6-luna",
+    "gpt-6-sol",
+    "gpt-6.1-sol",
     "gpt-6-astra",
 ];
 
@@ -444,6 +447,17 @@ mod tests {
                     .unwrap()
                     .name(),
                 "opencode"
+            );
+        }
+    }
+
+    #[test]
+    fn gpt_6_models_route_to_codex() {
+        let registry = Registry::new(AliasProvider::Codex);
+        for model in ["gpt-6-luna", "gpt-6-sol", "gpt-6.1-sol", "gpt-6-astra"] {
+            assert_eq!(
+                registry.provider_for_model(model, None).unwrap().name(),
+                "codex"
             );
         }
     }

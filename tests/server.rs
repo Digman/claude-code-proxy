@@ -1441,6 +1441,129 @@ async fn monitor_records_successful_request_events() {
 }
 
 #[tokio::test]
+async fn monitor_records_project_for_messages_environment_context() {
+    let monitor = MonitorHandle::new(10);
+    let response = app_with_options(routed_registry(), Some(monitor.clone()), true)
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .header("x-claude-code-session-id", "messages-environment")
+                .body(body_string(
+                    r##"{"model":"grok-4.5","max_tokens":32,"messages":[{"role":"user","content":[{"type":"text","text":"<environment_context>\n<cwd>/projects/messages-environment</cwd>\n<shell>zsh</shell>\n</environment_context>"}]}]}"##,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+    let _body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let state = monitor.snapshot();
+    assert_eq!(
+        state.recent[0].project.as_deref(),
+        Some("messages-environment")
+    );
+    assert_eq!(
+        state.sessions[0].project.as_deref(),
+        Some("messages-environment")
+    );
+}
+
+#[tokio::test]
+async fn monitor_records_project_for_native_responses_instructions() {
+    let monitor = MonitorHandle::new(10);
+    let response = app_with_options(routed_registry(), Some(monitor.clone()), true)
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .header("x-client-request-id", "native-responses-project")
+                .body(body_string(
+                    r##"{"model":"grok-4.5","instructions":"# Environment\n- Working directory: /projects/native-responses","input":"hello"}"##,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let _body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let state = monitor.snapshot();
+    assert_eq!(state.recent[0].project.as_deref(), Some("native-responses"));
+    assert_eq!(
+        state.sessions[0].project.as_deref(),
+        Some("native-responses")
+    );
+}
+
+#[tokio::test]
+async fn monitor_records_project_for_native_responses_environment_context() {
+    let monitor = MonitorHandle::new(10);
+    let response = app_with_options(routed_registry(), Some(monitor.clone()), true)
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .header("x-client-request-id", "native-responses-environment")
+                .body(body_string(
+                    r##"{"model":"grok-4.5","input":[{"role":"user","content":[{"type":"input_text","text":"<environment_context>\n<cwd>/projects/native-environment</cwd>\n<shell>zsh</shell>\n</environment_context>"}]}]}"##,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let _body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let state = monitor.snapshot();
+    assert_eq!(
+        state.recent[0].project.as_deref(),
+        Some("native-environment")
+    );
+    assert_eq!(
+        state.sessions[0].project.as_deref(),
+        Some("native-environment")
+    );
+}
+
+#[tokio::test]
+async fn monitor_records_project_for_native_chat_system_messages() {
+    let monitor = MonitorHandle::new(10);
+    let response = app_with_options(routed_registry(), Some(monitor.clone()), true)
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header("x-client-request-id", "native-chat-project")
+                .body(body_string(
+                    r#"{"model":"grok-4.5","messages":[{"role":"user","content":"Working directory: /projects/user-text"},{"role":"system","content":"Current working directory: /projects/native-chat"}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let _body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let state = monitor.snapshot();
+    assert_eq!(state.recent[0].project.as_deref(), Some("native-chat"));
+    assert_eq!(state.sessions[0].project.as_deref(), Some("native-chat"));
+}
+
+#[tokio::test]
 async fn monitor_records_invalid_json_failure() {
     let monitor = MonitorHandle::new(10);
     let app = app_with_monitor(
@@ -1527,6 +1650,7 @@ async fn models_endpoint_lists_supported_models() {
     assert!(!data.is_empty());
     let ids: Vec<&str> = data.iter().map(|m| m["id"].as_str().unwrap()).collect();
     assert!(ids.contains(&"gpt-5.6-sol"));
+    assert!(ids.contains(&"gpt-6.1-sol"));
     assert!(ids.contains(&"grok-4.6"));
     for entry in data {
         assert_eq!(entry["type"], "model");

@@ -920,6 +920,11 @@ async fn handler_responses(State(state): State<Arc<AppState>>, req: Request<Body
             return monitor_response_body(response, request_guard);
         }
     };
+    publish_project(
+        state.monitor.as_ref(),
+        &req_id,
+        project::name_from_openai_request(&body),
+    );
     let (requested_model, normalized_model) = match extract_model(&body) {
         Ok(model) => model,
         Err(error) => return monitor_response_body(error.response(), request_guard),
@@ -1152,6 +1157,11 @@ async fn handler_chat_completions(
             return monitor_response_body(response, request_guard);
         }
     };
+    publish_project(
+        state.monitor.as_ref(),
+        &req_id,
+        project::name_from_openai_request(&body),
+    );
     let (requested_model, normalized_model) = match extract_model(&body) {
         Ok(model) => model,
         Err(error) => return monitor_response_body(error.response(), request_guard),
@@ -1409,6 +1419,12 @@ fn log_native_request_completed(
     );
 }
 
+fn publish_project(monitor: Option<&MonitorHandle>, request_id: &str, project: Option<String>) {
+    if let (Some(monitor), Some(project)) = (monitor, project) {
+        monitor.project_resolved(request_id, project);
+    }
+}
+
 async fn dispatch_request(
     state: Arc<AppState>,
     req: Request<Body>,
@@ -1534,13 +1550,16 @@ async fn dispatch_request(
         }
     };
 
-    if let Some(project) = project::name_from_request(
+    let project_name = project::name_from_request(
         body.extra.get("system"),
         body.messages.iter().rev().map(|message| &message.content),
-    ) && let Some(monitor) = state.monitor.as_ref()
-    {
-        monitor.project_resolved(&req_id, project);
-    }
+    )
+    .or_else(|| {
+        (!count_tokens)
+            .then(|| project::name_from_claude_session(session_id.as_deref()))
+            .flatten()
+    });
+    publish_project(state.monitor.as_ref(), &req_id, project_name);
 
     let model = match body.model.as_deref() {
         Some(model) => model,
@@ -1830,19 +1849,107 @@ fn stamp_request_id(mut response: Response, req_id: &str) -> Response {
     response
 }
 
-fn monitor_response_body(response: Response, guard: RequestMonitorGuard) -> Response {
+const RESPONSE_MODEL_BUFFER_LIMIT: usize = 256 * 1024;
+
+struct ResponseModelObserver {
+    sse: bool,
+    pending: Vec<u8>,
+    observed: bool,
+}
+
+impl ResponseModelObserver {
+    fn new(content_type: Option<&str>) -> Self {
+        Self {
+            sse: content_type
+                .is_some_and(|value| value.to_ascii_lowercase().contains("text/event-stream")),
+            pending: Vec::new(),
+            observed: false,
+        }
+    }
+
+    fn observe(&mut self, bytes: &[u8], monitor: Option<&MonitorHandle>, request_id: &str) {
+        let Some(monitor) = monitor else {
+            return;
+        };
+        if self.observed {
+            return;
+        }
+        if self.sse {
+            self.pending.extend_from_slice(bytes);
+            while let Some(index) = self.pending.iter().position(|byte| *byte == b'\n') {
+                let line = self.pending.drain(..=index).collect::<Vec<_>>();
+                let line = line.strip_suffix(b"\n").unwrap_or(&line);
+                let line = line.strip_suffix(b"\r").unwrap_or(line);
+                let Some(data) = line.strip_prefix(b"data:") else {
+                    continue;
+                };
+                let data = data.strip_prefix(b" ").unwrap_or(data);
+                if data == b"[DONE]" {
+                    continue;
+                }
+                let Ok(value) = serde_json::from_slice::<Value>(data) else {
+                    continue;
+                };
+                if let Some(model) = response_model_from_value(&value) {
+                    monitor.response_model(request_id, model);
+                    self.observed = true;
+                    self.pending.clear();
+                    return;
+                }
+            }
+            if self.pending.len() > RESPONSE_MODEL_BUFFER_LIMIT {
+                self.pending.clear();
+            }
+        } else {
+            if self.pending.len().saturating_add(bytes.len()) > RESPONSE_MODEL_BUFFER_LIMIT {
+                self.observed = true;
+                self.pending.clear();
+                return;
+            }
+            self.pending.extend_from_slice(bytes);
+            if let Ok(value) = serde_json::from_slice::<Value>(&self.pending) {
+                if let Some(model) = response_model_from_value(&value) {
+                    monitor.response_model(request_id, model);
+                }
+                self.observed = true;
+                self.pending.clear();
+            }
+        }
+    }
+}
+
+fn response_model_from_value(value: &Value) -> Option<&str> {
+    value
+        .get("model")
+        .and_then(Value::as_str)
+        .or_else(|| value.get("response").and_then(response_model_from_value))
+        .or_else(|| value.get("message").and_then(response_model_from_value))
+}
+
+fn monitor_response_body(response: Response, mut guard: RequestMonitorGuard) -> Response {
     let response = stamp_request_id(response, &guard.req_id);
     let status = response.status();
     let outcome = response.extensions().get::<ResponseOutcome>().cloned();
+    guard.attach_response(status, outcome.clone());
     let (parts, body) = response.into_parts();
+    let content_type = parts
+        .headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok());
+    let model_observer = ResponseModelObserver::new(content_type);
     let stream = futures_util::stream::unfold(
-        (body, guard, outcome),
-        move |(mut body, mut guard, outcome)| async move {
+        (body, guard, outcome, model_observer),
+        move |(mut body, mut guard, outcome, mut model_observer)| async move {
             match body.frame().await {
-                Some(Ok(frame)) => Some((Ok(frame), (body, guard, outcome))),
+                Some(Ok(frame)) => {
+                    if let Some(data) = frame.data_ref() {
+                        model_observer.observe(data, guard.monitor.as_ref(), &guard.req_id);
+                    }
+                    Some((Ok(frame), (body, guard, outcome, model_observer)))
+                }
                 Some(Err(err)) => {
                     guard.failed(status, err.to_string());
-                    Some((Err(err), (body, guard, outcome)))
+                    Some((Err(err), (body, guard, outcome, model_observer)))
                 }
                 None => {
                     if let Some(message) = outcome.as_ref().and_then(ResponseOutcome::failure) {
@@ -2055,11 +2162,23 @@ fn redact_error_key(value: Value) -> Value {
 struct RequestMonitorGuard {
     monitor: Option<MonitorHandle>,
     req_id: String,
+    status: StatusCode,
+    outcome: Option<ResponseOutcome>,
 }
 
 impl RequestMonitorGuard {
     fn new(monitor: Option<MonitorHandle>, req_id: String) -> Self {
-        Self { monitor, req_id }
+        Self {
+            monitor,
+            req_id,
+            status: StatusCode::OK,
+            outcome: None,
+        }
+    }
+
+    fn attach_response(&mut self, status: StatusCode, outcome: Option<ResponseOutcome>) {
+        self.status = status;
+        self.outcome = outcome;
     }
 
     fn completed(&mut self, status: StatusCode) {
@@ -2077,7 +2196,14 @@ impl RequestMonitorGuard {
 
 impl Drop for RequestMonitorGuard {
     fn drop(&mut self) {
-        if let Some(monitor) = self.monitor.as_ref() {
+        if self
+            .outcome
+            .as_ref()
+            .is_some_and(ResponseOutcome::is_successful_terminal)
+            && self.status.is_success()
+        {
+            self.completed(self.status);
+        } else if let Some(monitor) = self.monitor.as_ref() {
             monitor.request_abandoned(&self.req_id, "Request future ended before completion");
         }
     }
@@ -2265,6 +2391,83 @@ mod request_id_header_tests {
 }
 
 #[cfg(test)]
+mod response_model_tests {
+    use super::{
+        RequestMonitorGuard, ResponseModelObserver, monitor_response_body,
+        response_model_from_value,
+    };
+    use crate::monitor::{EndpointKind, MonitorHandle};
+    use axum::{body::Body, response::Response};
+    use http_body_util::BodyExt;
+    use serde_json::json;
+
+    fn monitor_with_route() -> MonitorHandle {
+        let monitor = MonitorHandle::new(10);
+        monitor.request_started("r1", None, None, EndpointKind::Messages);
+        monitor.provider_selected("r1", "codex", "a", None);
+        monitor.model_resolved("r1", "b");
+        monitor
+    }
+
+    #[test]
+    fn response_model_observer_reads_json_response_model() {
+        let monitor = monitor_with_route();
+        let mut observer = ResponseModelObserver::new(Some("application/json"));
+
+        observer.observe(br#"{"id":"response","model":"c"}"#, Some(&monitor), "r1");
+
+        assert_eq!(
+            monitor.snapshot().active[0].model.as_deref(),
+            Some("a → b ← c")
+        );
+    }
+
+    #[tokio::test]
+    async fn monitor_response_body_publishes_json_response_model() {
+        let monitor = monitor_with_route();
+        let response = Response::builder()
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"model":"c"}"#))
+            .unwrap();
+        let response = monitor_response_body(
+            response,
+            RequestMonitorGuard::new(Some(monitor.clone()), "r1".to_string()),
+        );
+
+        response.into_body().collect().await.unwrap();
+
+        let state = monitor.snapshot();
+        assert_eq!(state.recent[0].model.as_deref(), Some("a → b ← c"));
+    }
+
+    #[test]
+    fn response_model_observer_reads_split_nested_sse_response_model() {
+        let monitor = monitor_with_route();
+        let mut observer = ResponseModelObserver::new(Some("text/event-stream"));
+
+        observer.observe(
+            b"event: message_start\ndata: {\"message\":{\"mo",
+            Some(&monitor),
+            "r1",
+        );
+        observer.observe(b"del\":\"c\"}}\n\n", Some(&monitor), "r1");
+
+        assert_eq!(
+            monitor.snapshot().active[0].model.as_deref(),
+            Some("a → b ← c")
+        );
+    }
+
+    #[test]
+    fn response_model_from_value_accepts_openai_response_envelope() {
+        assert_eq!(
+            response_model_from_value(&json!({"response": {"model": "c"}})),
+            Some("c")
+        );
+    }
+}
+
+#[cfg(test)]
 mod auto_review_tests {
     use super::{
         RequestMonitorGuard, apply_auto_review_model, headers_to_record,
@@ -2316,6 +2519,56 @@ mod auto_review_tests {
         assert_eq!(
             state.recent[0].error.as_deref(),
             Some("WebSocket idle timeout after 300000ms")
+        );
+    }
+
+    #[tokio::test]
+    async fn completed_stream_cancel_is_recorded_as_completed() {
+        use http_body_util::BodyExt as _;
+
+        let monitor = MonitorHandle::new(10);
+        let req_id = "stream-completed-cancel";
+        monitor.request_started(req_id, None, None, EndpointKind::Messages);
+        let outcome = ResponseOutcome::default();
+        outcome.mark_terminal_success();
+        let mut response = axum::response::Response::new(axum::body::Body::from("partial"));
+        response.extensions_mut().insert(outcome);
+        let response = monitor_response_body(
+            response,
+            RequestMonitorGuard::new(Some(monitor.clone()), req_id.to_string()),
+        );
+        let mut body = response.into_body();
+        let _ = body.frame().await.unwrap().unwrap();
+        drop(body);
+
+        let state = monitor.snapshot();
+        assert_eq!(state.recent.len(), 1);
+        assert_eq!(state.recent[0].status, RequestStatus::Completed);
+        assert_eq!(state.recent[0].http_status, Some(200));
+    }
+
+    #[tokio::test]
+    async fn incomplete_stream_cancel_remains_failed() {
+        use http_body_util::BodyExt as _;
+
+        let monitor = MonitorHandle::new(10);
+        let req_id = "stream-incomplete-cancel";
+        monitor.request_started(req_id, None, None, EndpointKind::Messages);
+        let response = monitor_response_body(
+            axum::response::Response::new(axum::body::Body::from("partial")),
+            RequestMonitorGuard::new(Some(monitor.clone()), req_id.to_string()),
+        );
+        let mut body = response.into_body();
+        let _ = body.frame().await.unwrap().unwrap();
+        drop(body);
+
+        let state = monitor.snapshot();
+        assert_eq!(state.recent.len(), 1);
+        assert_eq!(state.recent[0].status, RequestStatus::Failed);
+        assert_eq!(state.recent[0].http_status, None);
+        assert_eq!(
+            state.recent[0].error.as_deref(),
+            Some("Request future ended before completion")
         );
     }
 

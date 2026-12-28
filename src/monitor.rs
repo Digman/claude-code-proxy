@@ -111,6 +111,10 @@ pub enum MonitorEvent {
         request_id: String,
         model: String,
     },
+    ResponseModel {
+        request_id: String,
+        model: String,
+    },
     CompactionStarted {
         request_id: String,
     },
@@ -180,6 +184,9 @@ pub struct ActiveRequest {
     pub project: Option<String>,
     pub provider: Option<String>,
     pub model: Option<String>,
+    requested_model: Option<String>,
+    resolved_model: Option<String>,
+    response_model: Option<String>,
     pub effort: Option<String>,
     pub endpoint: EndpointKind,
     pub started_at: SystemTime,
@@ -219,6 +226,52 @@ impl ActiveRequest {
             self.stream_chunks,
             self.generation_duration.unwrap_or(Duration::ZERO),
         )
+    }
+
+    fn refresh_model_display(&mut self) {
+        self.model = format_model_display(
+            self.requested_model.as_deref(),
+            self.resolved_model.as_deref(),
+            self.response_model.as_deref(),
+        );
+    }
+}
+
+fn format_model_display(
+    requested: Option<&str>,
+    resolved: Option<&str>,
+    response: Option<&str>,
+) -> Option<String> {
+    match (requested, resolved, response) {
+        (Some(requested), Some(resolved), Some(response))
+            if requested == resolved && resolved == response =>
+        {
+            Some(requested.to_string())
+        }
+        (Some(requested), Some(resolved), Some(response))
+            if requested != resolved && resolved != response =>
+        {
+            Some(format!("{requested} → {resolved} ← {response}"))
+        }
+        (Some(requested), Some(resolved), Some(_response)) if requested != resolved => {
+            Some(format!("{requested} → {resolved}"))
+        }
+        (Some(requested), Some(resolved), Some(response)) if resolved != response => {
+            Some(format!("{requested} ← {response}"))
+        }
+        (Some(requested), Some(resolved), _) if requested != resolved => {
+            Some(format!("{requested} → {resolved}"))
+        }
+        (_, Some(resolved), Some(response)) if resolved != response => {
+            Some(format!("{resolved} ← {response}"))
+        }
+        (_, Some(resolved), _) => Some(resolved.to_string()),
+        (Some(requested), _, Some(response)) if requested != response => {
+            Some(format!("{requested} ← {response}"))
+        }
+        (Some(requested), _, _) => Some(requested.to_string()),
+        (_, _, Some(response)) => Some(response.to_string()),
+        (None, None, None) => None,
     }
 }
 
@@ -507,6 +560,13 @@ impl MonitorHandle {
         });
     }
 
+    pub fn response_model(&self, request_id: impl Into<String>, model: impl Into<String>) {
+        self.publish(MonitorEvent::ResponseModel {
+            request_id: request_id.into(),
+            model: model.into(),
+        });
+    }
+
     pub fn compaction_started(&self, request_id: impl Into<String>) {
         self.publish(MonitorEvent::CompactionStarted {
             request_id: request_id.into(),
@@ -661,6 +721,9 @@ impl MonitorStore {
                         project: None,
                         provider: None,
                         model: None,
+                        requested_model: None,
+                        resolved_model: None,
+                        response_model: None,
                         effort: None,
                         endpoint,
                         started_at: SystemTime::now(),
@@ -704,19 +767,25 @@ impl MonitorStore {
                 effort,
             } => {
                 if let Some(active) = self.active.get_mut(&request_id) {
+                    active.requested_model = Some(model);
+                    active.resolved_model = None;
+                    active.response_model = None;
+                    active.refresh_model_display();
                     active.provider = Some(provider);
-                    active.model = Some(model);
                     active.effort = effort;
                     active.status = RequestStatus::ProviderSelected;
                 }
             }
             MonitorEvent::ModelResolved { request_id, model } => {
                 if let Some(active) = self.active.get_mut(&request_id) {
-                    active.model = Some(match active.model.take() {
-                        Some(incoming) if incoming != model => format!("{incoming} → {model}"),
-                        Some(incoming) => incoming,
-                        None => model,
-                    });
+                    active.resolved_model = Some(model);
+                    active.refresh_model_display();
+                }
+            }
+            MonitorEvent::ResponseModel { request_id, model } => {
+                if let Some(active) = self.active.get_mut(&request_id) {
+                    active.response_model = Some(model);
+                    active.refresh_model_display();
                 }
             }
             MonitorEvent::CompactionStarted { request_id } => {
@@ -988,6 +1057,9 @@ impl MonitorStore {
                 project: None,
                 provider: None,
                 model: None,
+                requested_model: None,
+                resolved_model: None,
+                response_model: None,
                 effort: None,
                 endpoint: EndpointKind::Messages,
                 started_at: SystemTime::now(),
@@ -1462,17 +1534,52 @@ mod tests {
     }
 
     #[test]
-    fn resolved_model_appends_to_incoming_alias() {
+    fn resolved_model_preserves_request_mapping() {
         let monitor = MonitorHandle::new(10);
         monitor.request_started("r1", None, None, EndpointKind::Messages);
         monitor.provider_selected("r1", "codex", "claude-sonnet-4-6", None);
         monitor.model_resolved("r1", "gpt-5.4");
+        monitor.response_model("r1", "gpt-5.4");
 
         let state = monitor.snapshot();
         assert_eq!(
             state.active[0].model.as_deref(),
             Some("claude-sonnet-4-6 → gpt-5.4")
         );
+    }
+
+    #[test]
+    fn response_model_adds_a_reverse_mapping_when_it_differs_from_resolved_model() {
+        let monitor = MonitorHandle::new(10);
+        monitor.request_started("r1", None, None, EndpointKind::Messages);
+        monitor.provider_selected("r1", "codex", "claude-sonnet-4-6", None);
+        monitor.model_resolved("r1", "gpt-5.4");
+        monitor.response_model("r1", "gpt-5.5");
+
+        let state = monitor.snapshot();
+        assert_eq!(
+            state.active[0].model.as_deref(),
+            Some("claude-sonnet-4-6 → gpt-5.4 ← gpt-5.5")
+        );
+
+        monitor.request_completed("r1", 200, None, None);
+        let state = monitor.snapshot();
+        assert_eq!(
+            state.recent[0].model.as_deref(),
+            Some("claude-sonnet-4-6 → gpt-5.4 ← gpt-5.5")
+        );
+    }
+
+    #[test]
+    fn response_model_replaces_same_request_and_resolved_model() {
+        let monitor = MonitorHandle::new(10);
+        monitor.request_started("r1", None, None, EndpointKind::Messages);
+        monitor.provider_selected("r1", "codex", "gpt-5.4", None);
+        monitor.model_resolved("r1", "gpt-5.4");
+        monitor.response_model("r1", "gpt-5.5");
+
+        let state = monitor.snapshot();
+        assert_eq!(state.active[0].model.as_deref(), Some("gpt-5.4 ← gpt-5.5"));
     }
 
     #[test]

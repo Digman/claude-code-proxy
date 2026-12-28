@@ -1024,6 +1024,17 @@ impl NativeResponseObserver {
                 .and_then(Value::as_str)
                 .unwrap_or("Native Responses stream failed");
             self.outcome.fail(message.to_string());
+            return;
+        }
+
+        let response_status = value
+            .pointer("/response/status")
+            .or_else(|| value.get("status"))
+            .and_then(Value::as_str);
+        if super::events::event_is_success_terminal(value)
+            || (event_type.is_none() && response_status == Some("completed"))
+        {
+            self.outcome.mark_terminal_success();
         }
     }
 
@@ -1176,6 +1187,19 @@ mod tests {
         observer.finish("complete");
 
         assert_eq!(outcome.failure(), None);
+        assert!(outcome.has_terminal_success());
+    }
+
+    #[test]
+    fn completed_sse_event_marks_terminal_success() {
+        let outcome = ResponseOutcome::default();
+        let mut observer = NativeResponseObserver::new(observer_context(), true, outcome.clone());
+        observer.observe(
+            b"data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+        );
+
+        assert_eq!(outcome.failure(), None);
+        assert!(outcome.has_terminal_success());
     }
 
     #[test]

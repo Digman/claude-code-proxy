@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use axum::{body::Body, http::StatusCode, response::Response};
 use bytes::Bytes;
 use clap::Subcommand;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Subcommand)]
@@ -65,11 +66,24 @@ pub enum GenerationBody {
 #[derive(Clone, Default)]
 pub struct ResponseOutcome {
     failure: Arc<Mutex<Option<String>>>,
+    terminal_success: Arc<AtomicBool>,
 }
 
 impl ResponseOutcome {
     pub fn failure(&self) -> Option<String> {
         self.failure.lock().ok().and_then(|failure| failure.clone())
+    }
+
+    pub(crate) fn mark_terminal_success(&self) {
+        self.terminal_success.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn has_terminal_success(&self) -> bool {
+        self.terminal_success.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn is_successful_terminal(&self) -> bool {
+        self.has_terminal_success() && self.failure().is_none()
     }
 
     pub(crate) fn fail(&self, message: String) {

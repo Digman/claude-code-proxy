@@ -711,8 +711,8 @@ impl Provider for CodexProvider {
 
 /// Picks the upstream model and lane for a request. Hosted web_search must
 /// run on the full Responses API (the lite lane rejects hosted tools), and
-/// lite-only models like gpt-5.6-luna don't exist there, so such requests
-/// are upgraded to a full-lane model. Returns whether to use the lite lane.
+/// lite-only Luna models don't exist there, so such requests are upgraded to
+/// the matching full-lane model. Returns whether to use the lite lane.
 fn apply_model_lane_for_request(model: &mut String, body: &MessagesRequest) -> bool {
     if has_hosted_web_search(body) {
         *model = full_lane_web_search_model(model).to_string();
@@ -2556,6 +2556,10 @@ mod tests {
             ("gpt-5.6-luna", "gpt-5.6-sol"),
             ("gpt-5.6-sol", "gpt-5.6-sol"),
             ("gpt-5.6-terra", "gpt-5.6-terra"),
+            ("gpt-6-luna", "gpt-6-sol"),
+            ("gpt-6-sol", "gpt-6-sol"),
+            ("gpt-6.1-sol", "gpt-6.1-sol"),
+            ("gpt-6-astra", "gpt-6-astra"),
             ("gpt-5.4", "gpt-5.4"),
         ] {
             let mut model = resolved.to_string();
@@ -2573,6 +2577,10 @@ mod tests {
         for (resolved, lite_expected) in [
             ("gpt-5.6-luna", true),
             ("gpt-5.6-sol", true),
+            ("gpt-6-luna", true),
+            ("gpt-6-sol", true),
+            ("gpt-6.1-sol", true),
+            ("gpt-6-astra", true),
             ("gpt-5.4", false),
         ] {
             let mut model = resolved.to_string();
@@ -3252,6 +3260,13 @@ mod tests {
         assert!(models.contains(&"gpt-5.6-sol-fast".to_string()));
         assert!(models.contains(&"gpt-5.6-terra".to_string()));
         assert!(models.contains(&"gpt-5.6-luna".to_string()));
+        assert!(models.contains(&"gpt-6-luna".to_string()));
+        assert!(models.contains(&"gpt-6-luna-fast".to_string()));
+        assert!(models.contains(&"gpt-6-sol".to_string()));
+        assert!(models.contains(&"gpt-6-sol-fast".to_string()));
+        assert!(models.contains(&"gpt-6.1-sol".to_string()));
+        assert!(models.contains(&"gpt-6.1-sol-fast".to_string()));
+        assert!(models.contains(&"gpt-6-astra".to_string()));
         assert!(models.contains(&"gpt-5.4".to_string()));
         assert!(models.contains(&"gpt-5.4-mini".to_string()));
     }

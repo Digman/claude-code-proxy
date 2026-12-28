@@ -14,6 +14,9 @@ pub const ALLOWED_MODELS: &[&str] = &[
     "gpt-5.6-luna",
     "gpt-5.6-sol",
     "gpt-5.6-terra",
+    "gpt-6-luna",
+    "gpt-6-sol",
+    "gpt-6.1-sol",
     "gpt-6-astra",
 ];
 
@@ -117,31 +120,31 @@ pub fn assert_allowed_model(model: &str) -> Result<(), ModelNotAllowedError> {
     }
 }
 
-/// The gpt-5.6 family and gpt-6-astra default to Responses Lite, whose
-/// protocol requires serialized tool calls. The opt-in full lane enables
-/// parallel tool calls for Sol, Terra, and Astra; Luna remains Lite-only at
-/// the lane selector, while hosted web_search uses full Responses.
+/// The gpt-5.6 and gpt-6 families default to Responses Lite, whose protocol
+/// requires serialized tool calls. The opt-in full lane enables parallel tool
+/// calls for Sol, Terra, and Astra; Luna remains Lite-only at the lane
+/// selector, while hosted web_search uses full Responses.
 pub fn uses_responses_lite(model: &str) -> bool {
     uses_responses_lite_with_full_lane(model, config::codex_full_lane())
 }
 
 fn uses_responses_lite_with_full_lane(model: &str, full_lane: bool) -> bool {
     match model {
-        "gpt-5.6-luna" => true,
-        "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-6-astra" => !full_lane,
+        "gpt-5.6-luna" | "gpt-6-luna" => true,
+        "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-6-sol" | "gpt-6.1-sol" | "gpt-6-astra" => !full_lane,
         _ => false,
     }
 }
 
-/// `gpt-5.6-luna` exists only behind the Responses Lite lane; the full
-/// Responses API resolves it to a `-free` variant and returns 404 (Model not
-/// found gpt-5.6-luna-free-...). Hosted web_search requests must run on the
-/// full lane, so luna is upgraded to its nearest full-lane sibling.
+/// The Luna models exist only behind the Responses Lite lane; the full
+/// Responses API resolves them to a `-free` variant and returns 404. Hosted
+/// web_search requests must run on the full lane, so Luna is upgraded to its
+/// nearest full-lane sibling in the same model family.
 pub fn full_lane_web_search_model(model: &str) -> &str {
-    if model == "gpt-5.6-luna" {
-        "gpt-5.6-sol"
-    } else {
-        model
+    match model {
+        "gpt-5.6-luna" => "gpt-5.6-sol",
+        "gpt-6-luna" => "gpt-6-sol",
+        _ => model,
     }
 }
 
@@ -167,11 +170,14 @@ mod tests {
     }
 
     #[test]
-    fn responses_lite_defaults_for_56_family_and_gpt_6_astra() {
+    fn responses_lite_defaults_for_56_and_6_families() {
         for model in [
             "gpt-5.6-luna",
             "gpt-5.6-sol",
             "gpt-5.6-terra",
+            "gpt-6-luna",
+            "gpt-6-sol",
+            "gpt-6.1-sol",
             "gpt-6-astra",
         ] {
             assert!(uses_responses_lite_with_full_lane(model, false));
@@ -185,14 +191,20 @@ mod tests {
     fn full_lane_selector_enables_sol_terra_and_astra() {
         assert!(!uses_responses_lite_with_full_lane("gpt-5.6-sol", true));
         assert!(!uses_responses_lite_with_full_lane("gpt-5.6-terra", true));
+        assert!(!uses_responses_lite_with_full_lane("gpt-6-sol", true));
+        assert!(!uses_responses_lite_with_full_lane("gpt-6.1-sol", true));
         assert!(!uses_responses_lite_with_full_lane("gpt-6-astra", true));
         assert!(uses_responses_lite_with_full_lane("gpt-5.6-luna", true));
+        assert!(uses_responses_lite_with_full_lane("gpt-6-luna", true));
     }
 
     #[test]
     fn web_search_upgrades_luna_to_full_lane_sibling() {
         assert_eq!(full_lane_web_search_model("gpt-5.6-luna"), "gpt-5.6-sol");
+        assert_eq!(full_lane_web_search_model("gpt-6-luna"), "gpt-6-sol");
         assert_eq!(full_lane_web_search_model("gpt-5.6-sol"), "gpt-5.6-sol");
+        assert_eq!(full_lane_web_search_model("gpt-6-sol"), "gpt-6-sol");
+        assert_eq!(full_lane_web_search_model("gpt-6.1-sol"), "gpt-6.1-sol");
         assert_eq!(full_lane_web_search_model("gpt-5.6-terra"), "gpt-5.6-terra");
         assert_eq!(full_lane_web_search_model("gpt-5.4"), "gpt-5.4");
     }
@@ -235,6 +247,9 @@ mod tests {
     fn fast_suffix_adds_priority() {
         for (requested, resolved) in [
             ("gpt-5.6-sol-fast", "gpt-5.6-sol"),
+            ("gpt-6-luna-fast", "gpt-6-luna"),
+            ("gpt-6-sol-fast", "gpt-6-sol"),
+            ("gpt-6.1-sol-fast", "gpt-6.1-sol"),
             ("gpt-6-astra-fast", "gpt-6-astra"),
         ] {
             let r = resolve_model_request(requested);
@@ -249,6 +264,10 @@ mod tests {
         assert!(assert_allowed_model("gpt-5.6-sol").is_ok());
         assert!(assert_allowed_model("gpt-5.6-terra").is_ok());
         assert!(assert_allowed_model("gpt-5.6-luna").is_ok());
+        assert!(assert_allowed_model("gpt-6-sol").is_ok());
+        assert!(assert_allowed_model("gpt-6.1-sol").is_ok());
+        assert!(assert_allowed_model("gpt-6-luna").is_ok());
+        assert!(assert_allowed_model("gpt-6-astra").is_ok());
     }
 
     #[test]

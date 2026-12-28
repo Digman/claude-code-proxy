@@ -29,6 +29,11 @@ In an attached dashboard, `q` and `Ctrl-C` detach immediately and leave the serv
 - Input and output token totals
 - Output throughput based on matched upstream timing and cumulative usage samples
 - Paths to traffic captures when capture is enabled
+
+For a short Claude Code continuation request that omits the working directory,
+the proxy can resolve the project from the matching `sessionId` and `cwd` in
+the local `~/.claude/sessions/*.json` record. Request metadata remains the
+first source; unreadable, missing, or unrelated session records are ignored.
 - Configuration overrides and a ready-to-copy Claude Code setup
 
 ## Keyboard controls

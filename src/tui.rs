@@ -3478,6 +3478,39 @@ mod tests {
     }
 
     #[test]
+    fn request_tables_share_response_model_mapping() {
+        let monitor = MonitorHandle::new(10);
+        monitor.request_started("request-1", None, None, EndpointKind::Messages);
+        monitor.provider_selected("request-1", "codex", "a", None);
+        monitor.model_resolved("request-1", "b");
+        monitor.response_model("request-1", "c");
+        let active_state: MonitorSnapshot = monitor.snapshot().into();
+
+        let active = draw(180, 8, |frame| {
+            render_active(
+                frame,
+                frame.area(),
+                &active_state.active,
+                &active_state.provider_egress,
+                0,
+            )
+        });
+        assert!(buffer_text(&active).contains("a → b ← c"));
+
+        monitor.request_failed("request-1", Some(502), "upstream rejected");
+        let completed_state: MonitorSnapshot = monitor.snapshot().into();
+        let recent = draw(180, 8, |frame| {
+            render_recent(frame, frame.area(), &completed_state.recent, 0, false)
+        });
+        assert!(buffer_text(&recent).contains("a → b ← c"));
+
+        let events = draw(180, 8, |frame| {
+            render_events(frame, frame.area(), &completed_state.recent)
+        });
+        assert!(buffer_text(&events).contains("a → b ← c"));
+    }
+
+    #[test]
     fn selected_rows_scroll_into_table_viewports() {
         let state: MonitorSnapshot = mock_state().into();
         let sessions = (0..12)
